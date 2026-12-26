@@ -1,0 +1,8 @@
+{
+  "name": "LocalLLM Optimizer",
+  "description": "Optimize, deploy, and run your small language models offline for faster inference and private, browser-free local access.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
