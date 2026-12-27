@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ShieldCheck,
   ShieldAlert,
@@ -28,6 +28,7 @@ import { MathMessageRenderer } from './MathMessageRenderer';
 
 interface AuditReportDrawerProps {
   audit: AuditMetadata;
+  localDraft?: string;
   verifiedAnswer?: string;
   elapsedMs?: number;
   onOpenSettings?: () => void;
@@ -168,6 +169,7 @@ function collectGroundingSources(audit: AuditMetadata): AuditReference[] {
 
 export const AuditReportDrawer: React.FC<AuditReportDrawerProps> = ({
   audit,
+  localDraft,
   elapsedMs,
   onOpenSettings,
   onRequestDraftDiff,
@@ -251,17 +253,15 @@ export const AuditReportDrawer: React.FC<AuditReportDrawerProps> = ({
       safeToString(audit?.critic_report || audit?.auditReport || audit?.summary)
     ).trim() || DEFAULT_VERIFICATION_SUMMARY;
 
-  const originalDraftText = cleanAsterText(safeToString(audit?.originalDraft));
+  const originalDraftText = cleanAsterText(safeToString(localDraft || audit?.originalDraft));
   const diffErrorText = safeToString(audit?.diffError).trim();
   const transportLabel =
     audit?.transport === 'local-bridge' ? 'Local ADK Server' : 'Render ADK Server';
   const overallStyle = overallVerdict ? getVerdictBadgeStyle(overallVerdict) : null;
 
-  const handleToggleDrawer = () => {
-    const willExpand = !expanded;
-    setExpanded(willExpand);
+  useEffect(() => {
     if (
-      willExpand &&
+      expanded &&
       onRequestDraftDiff &&
       Boolean(originalDraftText) &&
       effectiveStatus === 'verified' &&
@@ -271,6 +271,18 @@ export const AuditReportDrawer: React.FC<AuditReportDrawerProps> = ({
     ) {
       onRequestDraftDiff();
     }
+  }, [
+    expanded,
+    originalDraftText,
+    effectiveStatus,
+    isDiffPerformed,
+    isDiffPending,
+    diffErrorText,
+    onRequestDraftDiff,
+  ]);
+
+  const handleToggleDrawer = () => {
+    setExpanded((prev) => !prev);
   };
 
   return (

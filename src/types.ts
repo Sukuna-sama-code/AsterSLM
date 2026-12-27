@@ -95,6 +95,7 @@ export interface ChatMessage {
   sources?: SourceItem[];
   plot?: PlotData;
   audit?: AuditMetadata;
+  localDraft?: string;
   streamStatus?: string;
   isStreaming?: boolean;
   timestamp: string;

@@ -211,10 +211,11 @@ export function App() {
    */
   const handleRequestDraftDiff = (msg: ChatMessage, msgIdx: number) => {
     const audit = msg?.audit;
+    const draftSource = safeToString(msg?.localDraft || audit?.originalDraft).trim();
     if (
       !audit ||
       resolveDisplayAuditStatus(audit) !== 'verified' ||
-      !audit.originalDraft?.trim() ||
+      !draftSource ||
       audit.diffPerformed ||
       audit.diffPending ||
       audit.diffError ||
@@ -233,7 +234,7 @@ export function App() {
       }
     }
     const verifiedAnswer = cleanAsterText(safeToString(msg.content));
-    const localDraft = cleanAsterText(safeToString(audit.originalDraft));
+    const localDraft = cleanAsterText(draftSource);
     if (!question || !verifiedAnswer || !localDraft) {
       return;
     }
@@ -744,7 +745,7 @@ export function App() {
           finalAnswer = draftAnswer;
         }
       } else {
-        // ONLINE VERIFIED MODE: "Blind Parallel Race + Background Diff" hybrid pipeline
+        // ONLINE VERIFIED MODE: "Blind Parallel Race + On-Demand Diff" hybrid pipeline
         const assistantMsgId = generateId();
         const bridgeBase = normalizeBridgeUrl(settings.auditor_bridge_url);
         const hasUrl = containsUrl(text);
@@ -761,19 +762,15 @@ export function App() {
           isStreaming: true,
           timestamp: new Date().toISOString(),
         };
-        setMessages([...updatedHistory, livePlaceholder]);
+        setMessages((prev) => [...prev, livePlaceholder]);
 
         let trackBSettled = false;
-        let trackACompleted = false;
         let trackADraft = '';
         let wakeUpTimer: ReturnType<typeof setTimeout> | undefined;
-        const trackAController = new AbortController();
 
-        const updateLivePlaceholder = (updater: (msg: ChatMessage) => ChatMessage) => {
-          setMessages((prev) => prev.map((m) => (m.id === assistantMsgId ? updater(m) : m)));
-        };
-
-        // Track A (Local Speculative Draft — Ollama): skip completely if message contains a URL
+        // Track A (Local Speculative Draft — Ollama):
+        // Skip if message contains a URL; otherwise run with a 30s timeout and NEVER abort
+        // when Track B finishes first so it can quietly attach `localDraft` in the background.
         if (!hasUrl) {
           const sysPrompt = buildSystemPrompt();
           const ollamaHistory = updatedHistory
@@ -786,55 +783,116 @@ export function App() {
             history: ollamaHistory,
             responseTokens: settings.response_tokens,
             hasDocSources: docSources.length > 0,
-            signal: trackAController.signal,
+            timeoutMs: 30000,
             onToken: (partialDraft) => {
-              if (trackBSettled) return;
-              updateLivePlaceholder((msg) => ({
-                ...msg,
-                content: partialDraft,
-                streamStatus: AUDITOR_CONFIG.localDraftStatusMessage,
-              }));
+              // Only stream live into bubble while Track B is still pending
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === assistantMsgId && m.isStreaming
+                    ? {
+                        ...m,
+                        content: partialDraft,
+                        streamStatus: AUDITOR_CONFIG.localDraftStatusMessage,
+                      }
+                    : m
+                )
+              );
             },
           })
             .then((trackARes) => {
-              if (trackBSettled || trackARes.aborted) return;
-
-              if (trackARes.completed && trackARes.draft.trim()) {
-                trackACompleted = true;
-                trackADraft = trackARes.draft.trim();
+              const finalDraft = trackARes.draft.trim();
+              if (finalDraft) {
+                trackADraft = finalDraft;
                 setOllamaConnected(true);
-                updateLivePlaceholder((msg) => ({
-                  ...msg,
-                  content: trackADraft,
-                  streamStatus: AUDITOR_CONFIG.localDraftStatusMessage,
-                }));
-                // If Track B is still pending a few seconds after Track A finishes, show wake-up status
-                wakeUpTimer = setTimeout(() => {
-                  if (!trackBSettled) {
-                    updateLivePlaceholder((msg) => ({
-                      ...msg,
-                      streamStatus: AUDITOR_CONFIG.wakeUpStatusMessage,
-                    }));
+
+                // Functionally merge localDraft by messageId into both live messages & saved conversations
+                patchMessageById(activeConvId, assistantMsgId, (m) => {
+                  const nextAudit = m.audit
+                    ? {
+                        ...m.audit,
+                        originalDraft: finalDraft,
+                      }
+                    : m.audit;
+
+                  // If Track B already rendered the verified answer, merge localDraft quietly
+                  if (!m.isStreaming) {
+                    const shouldFallbackContent =
+                      m.audit?.status === 'unverified' &&
+                      safeToString(m.content).startsWith('Unable to reach local Ollama');
+                    const nextModel =
+                      shouldFallbackContent
+                        ? settings.preferred_model
+                        : m.model &&
+                          !m.model.includes('->') &&
+                          m.model !== settings.preferred_model
+                        ? `${settings.preferred_model} -> ${m.model}`
+                        : m.model;
+                    return {
+                      ...m,
+                      content: shouldFallbackContent ? finalDraft : m.content,
+                      model: nextModel,
+                      warning: shouldFallbackContent ? null : m.warning,
+                      localDraft: finalDraft,
+                      audit: nextAudit,
+                    };
                   }
-                }, 3500);
+
+                  // Track B still pending: display completed local draft while waiting for ADK
+                  return {
+                    ...m,
+                    content: finalDraft,
+                    localDraft: finalDraft,
+                    streamStatus: AUDITOR_CONFIG.localDraftStatusMessage,
+                    audit: nextAudit,
+                  };
+                });
+
+                // If Track B is still pending a few seconds after Track A finishes, show wake-up status
+                if (!trackBSettled) {
+                  wakeUpTimer = setTimeout(() => {
+                    if (!trackBSettled) {
+                      setMessages((prev) =>
+                        prev.map((m) =>
+                          m.id === assistantMsgId && m.isStreaming
+                            ? {
+                                ...m,
+                                streamStatus: AUDITOR_CONFIG.wakeUpStatusMessage,
+                              }
+                            : m
+                        )
+                      );
+                    }
+                  }, 3500);
+                }
               } else {
-                // Ollama unreachable or failed fast: silently mark unavailable (no error banner)
+                // Ollama unreachable or returned empty: silently mark unavailable (no error banner)
                 if (!trackARes.reachable) {
                   setOllamaConnected(false);
                 }
-                updateLivePlaceholder((msg) => ({
-                  ...msg,
-                  streamStatus: AUDITOR_CONFIG.researchingStatusMessage,
-                }));
+                setMessages((prev) =>
+                  prev.map((m) =>
+                    m.id === assistantMsgId && m.isStreaming
+                      ? {
+                          ...m,
+                          streamStatus: AUDITOR_CONFIG.researchingStatusMessage,
+                        }
+                      : m
+                  )
+                );
               }
             })
             .catch(() => {
-              if (trackBSettled) return;
               setOllamaConnected(false);
-              updateLivePlaceholder((msg) => ({
-                ...msg,
-                streamStatus: AUDITOR_CONFIG.researchingStatusMessage,
-              }));
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === assistantMsgId && m.isStreaming
+                    ? {
+                        ...m,
+                        streamStatus: AUDITOR_CONFIG.researchingStatusMessage,
+                      }
+                    : m
+                )
+              );
             });
         }
 
@@ -863,12 +921,9 @@ export function App() {
           };
         }
 
-        // Track B has finished: cancel wake-up timer and abort Track A if still streaming
+        // Track B has finished: cancel wake-up timer, but DO NOT abort Track A!
         trackBSettled = true;
         if (wakeUpTimer) clearTimeout(wakeUpTimer);
-        if (!trackACompleted) {
-          trackAController.abort();
-        }
 
         const trackBSucceeded =
           trackBRes.audit.status === 'verified' ||
@@ -881,73 +936,120 @@ export function App() {
           safeToString(trackBRes.audit.agentName).trim() || AUDITOR_CONFIG.agentName;
 
         if (trackBSucceeded && verifiedText) {
-          finalAnswer = verifiedText;
-          usedModel = trackACompleted ? `${settings.preferred_model} -> ${agentLabel}` : agentLabel;
-          usedWarning = null;
-          usedAudit = {
-            ...trackBRes.audit,
-            originalDraft: trackACompleted ? trackADraft : undefined,
-            auditedQuestion: text,
-          };
           setBridgeStatus({ connected: true, authReady: true, agent: agentLabel });
-        } else if (trackACompleted && trackADraft) {
-          // Track B failed: gracefully preserve Track A's completed draft with Unverified badge
-          finalAnswer = trackADraft;
-          usedModel = settings.preferred_model;
-          usedAudit = {
-            ...trackBRes.audit,
-            status: 'unverified',
-            originalDraft: trackADraft,
-            auditedQuestion: text,
-          };
-        } else if (docSources.length > 0) {
-          const offRes = synthesizeOfflineResponse(text, docSources, settings, messages);
-          finalAnswer = offRes.answer;
-          usedTool = offRes.tool;
-          usedWarning = offRes.warning;
-          usedPlot = offRes.plot;
-          if (offRes.sources.length > 0) finalSources = offRes.sources;
-          usedAudit = {
-            ...trackBRes.audit,
-            status: 'unverified',
-          };
-        } else {
-          finalAnswer = `Unable to reach local Ollama (127.0.0.1:11434) or the ADK Auditor server (${bridgeBase}) to answer "${text.trim()}". The free Render instance may still be waking up — please retry in a few seconds.`;
-          usedWarning =
-            safeToString(trackBRes.audit.errorReason).trim() ||
-            'ADK Auditor server and local Ollama runtime are currently unreachable.';
-          usedAudit = {
-            ...trackBRes.audit,
-            status: 'unverified',
-          };
         }
 
         const elapsedMs = Math.max(12, Math.round(performance.now() - started));
-        const wordCount = finalAnswer.split(/\s+/).length;
-        const tokPerSec = Number(
-          ((wordCount * 1.3) / Math.max(0.15, elapsedMs / 1000)).toFixed(1)
-        );
 
-        const finalizedAssistantMsg: ChatMessage = {
-          id: assistantMsgId,
-          role: 'assistant',
-          content: cleanAsterText(finalAnswer),
-          model: usedModel,
-          tool: usedTool,
-          warning: usedWarning ? cleanAsterText(usedWarning) : null,
-          sources: finalSources,
-          plot: usedPlot,
-          audit: usedAudit,
-          isStreaming: false,
-          streamStatus: undefined,
-          timestamp: new Date().toISOString(),
-          elapsedMs,
-          tokensPerSec: tokPerSec,
+        const mergeTrackBIntoMessage = (existingMsg: ChatMessage): ChatMessage => {
+          const existingDraft = cleanAsterText(
+            safeToString(existingMsg.localDraft || existingMsg.audit?.originalDraft || trackADraft)
+          );
+          const hasExistingDraft = Boolean(existingDraft);
+
+          let resolvedAnswer = '';
+          let resolvedModel = settings.preferred_model;
+          let resolvedWarning: string | null = null;
+          let resolvedTool: string | null = null;
+          let resolvedPlot: ChatMessage['plot'] = undefined;
+          let resolvedSources = docSources;
+          let resolvedAudit: AuditMetadata;
+
+          if (trackBSucceeded && verifiedText) {
+            resolvedAnswer = verifiedText;
+            resolvedModel = hasExistingDraft
+              ? `${settings.preferred_model} -> ${agentLabel}`
+              : agentLabel;
+            resolvedWarning = null;
+            resolvedAudit = {
+              ...trackBRes.audit,
+              originalDraft: hasExistingDraft ? existingDraft : undefined,
+              auditedQuestion: text,
+            };
+          } else if (hasExistingDraft) {
+            // Track B failed: gracefully preserve Track A's completed draft with Unverified badge
+            resolvedAnswer = existingDraft;
+            resolvedModel = settings.preferred_model;
+            resolvedAudit = {
+              ...trackBRes.audit,
+              status: 'unverified',
+              originalDraft: existingDraft,
+              auditedQuestion: text,
+            };
+          } else if (docSources.length > 0) {
+            const offRes = synthesizeOfflineResponse(text, docSources, settings, messages);
+            resolvedAnswer = offRes.answer;
+            resolvedTool = offRes.tool;
+            resolvedWarning = offRes.warning;
+            resolvedPlot = offRes.plot;
+            if (offRes.sources.length > 0) resolvedSources = offRes.sources;
+            resolvedAudit = {
+              ...trackBRes.audit,
+              status: 'unverified',
+              auditedQuestion: text,
+            };
+          } else {
+            resolvedAnswer = `Unable to reach local Ollama (127.0.0.1:11434) or the ADK Auditor server (${bridgeBase}) to answer "${text.trim()}". The free Render instance may still be waking up — please retry in a few seconds.`;
+            resolvedWarning =
+              safeToString(trackBRes.audit.errorReason).trim() ||
+              'ADK Auditor server and local Ollama runtime are currently unreachable.';
+            resolvedAudit = {
+              ...trackBRes.audit,
+              status: 'unverified',
+              auditedQuestion: text,
+            };
+          }
+
+          const wordCount = resolvedAnswer.split(/\s+/).length;
+          const tokPerSec = Number(
+            ((wordCount * 1.3) / Math.max(0.15, elapsedMs / 1000)).toFixed(1)
+          );
+
+          return {
+            ...existingMsg,
+            content: cleanAsterText(resolvedAnswer),
+            localDraft: hasExistingDraft ? existingDraft : existingMsg.localDraft,
+            model: resolvedModel,
+            tool: resolvedTool,
+            warning: resolvedWarning ? cleanAsterText(resolvedWarning) : null,
+            sources: resolvedSources,
+            plot: resolvedPlot,
+            audit: resolvedAudit,
+            isStreaming: false,
+            streamStatus: undefined,
+            timestamp: new Date().toISOString(),
+            elapsedMs,
+            tokensPerSec: tokPerSec,
+          };
         };
 
-        const finalMessages = [...updatedHistory, finalizedAssistantMsg];
-        setMessages(finalMessages);
-        persistFinalConversation(finalMessages);
+        // Functional update keyed by assistantMsgId so Track A's localDraft is never overwritten
+        setMessages((prev) =>
+          prev.map((m) => (m.id === assistantMsgId ? mergeTrackBIntoMessage(m) : m))
+        );
+
+        if (settings.save_chats) {
+          const convId = activeConvId;
+          setCurrentConvId(convId);
+          setConversations((prev) => {
+            const existingConv = prev.find((c) => c.id === convId);
+            const title = existingConv?.title || cleanAsterText(text).slice(0, 64);
+            const existingAssistant = existingConv?.messages.find((m) => m.id === assistantMsgId);
+            const mergedAssistant = mergeTrackBIntoMessage(existingAssistant || livePlaceholder);
+            const nextConvMessages = existingAssistant
+              ? (existingConv?.messages || []).map((m) =>
+                  m.id === assistantMsgId ? mergedAssistant : m
+                )
+              : [...updatedHistory, mergedAssistant];
+            const updatedConv: ConversationRecord = {
+              id: convId,
+              title,
+              updated_at: new Date().toISOString(),
+              messages: nextConvMessages,
+            };
+            return [updatedConv, ...prev.filter((c) => c.id !== convId)];
+          });
+        }
 
         return;
       }
@@ -1565,13 +1667,24 @@ export function App() {
                               </p>
                             )}
 
-                            {!msg.isStreaming &&
-                              msg?.audit?.originalDraft &&
-                              (displayAuditStatus === 'verified' ||
-                                displayAuditStatus === 'verified-corrected' ||
-                                displayAuditStatus === 'unverified-no-sources' ||
-                                displayAuditStatus === 'unverified-check-report' ||
-                                displayAuditStatus === 'grounded-verdict-missing') && (
+                            {(() => {
+                              const resolvedLocalDraft = safeToString(
+                                msg?.localDraft || msg?.audit?.originalDraft
+                              ).trim();
+                              if (
+                                msg.isStreaming ||
+                                !resolvedLocalDraft ||
+                                !(
+                                  displayAuditStatus === 'verified' ||
+                                  displayAuditStatus === 'verified-corrected' ||
+                                  displayAuditStatus === 'unverified-no-sources' ||
+                                  displayAuditStatus === 'unverified-check-report' ||
+                                  displayAuditStatus === 'grounded-verdict-missing'
+                                )
+                              ) {
+                                return null;
+                              }
+                              return (
                                 <div className="ml-8 mt-2 space-y-2">
                                   <button
                                     type="button"
@@ -1597,7 +1710,7 @@ export function App() {
                                         <span className="font-semibold uppercase tracking-wider text-[#7E7682]">
                                           Aster&apos;s Local Draft ({settings.preferred_model})
                                         </span>
-                                        {msg.audit.agreementCount &&
+                                        {msg.audit?.agreementCount &&
                                           msg.audit.agreementCount.total > 0 && (
                                             <span className="font-mono text-[10px] px-2 py-0.5 rounded-full bg-[#E4ECEF] border border-[#C6D6DD] text-[#2F4E5E] font-semibold tabular-nums">
                                               {msg.audit.agreementCount.accurate}/
@@ -1606,18 +1719,21 @@ export function App() {
                                           )}
                                       </div>
                                       <div className="rounded-2xl clay-inset p-3.5 text-xs text-[#5C545E] leading-relaxed whitespace-pre-wrap">
-                                        <MathMessageRenderer
-                                          content={safeToString(msg.audit.originalDraft)}
-                                        />
+                                        <MathMessageRenderer content={resolvedLocalDraft} />
                                       </div>
                                     </div>
                                   )}
                                 </div>
-                              )}
+                              );
+                            })()}
 
                             {!msg.isStreaming && msg?.audit && (
                               <AuditReportDrawer
                                 audit={msg.audit}
+                                localDraft={
+                                  safeToString(msg?.localDraft || msg?.audit?.originalDraft).trim() ||
+                                  undefined
+                                }
                                 verifiedAnswer={safeToString(msg?.content)}
                                 elapsedMs={msg?.elapsedMs}
                                 onOpenSettings={() => setActiveTab('settings')}

@@ -790,37 +790,95 @@ export interface StreamLocalOllamaInput {
   history: Array<{ role: 'user' | 'assistant'; content: string }>;
   responseTokens?: number;
   hasDocSources?: boolean;
-  signal: AbortSignal;
+  timeoutMs?: number;
+  signal?: AbortSignal;
   onToken?: (partialDraft: string) => void;
 }
 
 export interface StreamLocalOllamaResult {
   completed: boolean;
   aborted: boolean;
+  timedOut: boolean;
   reachable: boolean;
   draft: string;
 }
 
+function extractOllamaChunkText(parsed: unknown): string {
+  if (!parsed || typeof parsed !== 'object') return '';
+  const obj = parsed as { message?: { content?: unknown }; response?: unknown };
+  if (typeof obj.message?.content === 'string') return obj.message.content;
+  if (typeof obj.response === 'string') return obj.response;
+  return '';
+}
+
 /**
  * Track A (Local Speculative Draft — Ollama):
- * Streams response tokens from `http://127.0.0.1:11434/api/chat` (`stream: true`)
- * with an external AbortSignal so Track B can cancel it immediately if Track B wins.
+ * Streams response tokens from `http://127.0.0.1:11434/api/chat` (`stream: true`),
+ * buffering incomplete NDJSON lines across chunks and accumulating every `message.content`
+ * (or `response`) chunk. Enforces a 30-second timeout by default and returns any partial
+ * draft already streamed if the timeout triggers.
  */
 export async function streamLocalOllamaDraft(
   input: StreamLocalOllamaInput
 ): Promise<StreamLocalOllamaResult> {
-  const { model, systemPrompt, history, responseTokens, hasDocSources, signal, onToken } = input;
-  let accumulatedRaw = '';
+  const {
+    model,
+    systemPrompt,
+    history,
+    responseTokens,
+    hasDocSources,
+    timeoutMs = 30000,
+    signal: externalSignal,
+    onToken,
+  } = input;
 
-  if (signal.aborted) {
-    return { completed: false, aborted: true, reachable: true, draft: '' };
+  let accumulatedRaw = '';
+  let buffer = '';
+  let timedOut = false;
+  let reachedServer = false;
+
+  const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      return { completed: false, aborted: true, timedOut: false, reachable: false, draft: '' };
+    }
+    externalSignal.addEventListener('abort', onExternalAbort, { once: true });
   }
+
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  const processNdjsonLine = (rawLine: string): boolean => {
+    const line = rawLine.trim();
+    if (!line) return false;
+    try {
+      const parsed = JSON.parse(line) as {
+        message?: { content?: unknown };
+        response?: unknown;
+        done?: boolean;
+      };
+      const chunkText = extractOllamaChunkText(parsed);
+      if (chunkText.length > 0) {
+        accumulatedRaw += chunkText;
+        const cleanedPartial = cleanStreamingDraftText(accumulatedRaw);
+        if (cleanedPartial) {
+          onToken?.(cleanedPartial);
+        }
+      }
+      return parsed?.done === true;
+    } catch {
+      return false;
+    }
+  };
 
   try {
     const res = await fetch('http://127.0.0.1:11434/api/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      signal,
+      signal: controller.signal,
       body: JSON.stringify({
         model,
         think: false,
@@ -839,112 +897,135 @@ export async function streamLocalOllamaDraft(
     });
 
     if (!res.ok) {
-      return { completed: false, aborted: false, reachable: false, draft: '' };
+      return { completed: false, aborted: false, timedOut: false, reachable: false, draft: '' };
     }
+    reachedServer = true;
 
     // Handle non-streaming fallback or readable NDJSON stream
     if (!res.body || typeof res.body.getReader !== 'function') {
       const data = await res.json().catch(() => null);
-      const rawContent = typeof data?.message?.content === 'string' ? data.message.content : '';
+      const rawContent = extractOllamaChunkText(data);
       const cleaned = cleanStreamingDraftText(rawContent);
-      if (cleaned && !signal.aborted) {
+      if (cleaned) {
         onToken?.(cleaned);
-        return { completed: true, aborted: false, reachable: true, draft: cleaned };
+        return {
+          completed: true,
+          aborted: false,
+          timedOut: false,
+          reachable: true,
+          draft: cleaned,
+        };
       }
-      return { completed: false, aborted: signal.aborted, reachable: true, draft: cleaned };
+      return {
+        completed: false,
+        aborted: controller.signal.aborted,
+        timedOut,
+        reachable: true,
+        draft: cleaned,
+      };
     }
 
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
-    let buffer = '';
     let doneFlag = false;
 
-    while (!signal.aborted) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-
-      const lines = buffer.split('\n');
-      buffer = lines.pop() ?? '';
-
-      for (const rawLine of lines) {
-        const line = rawLine.trim();
-        if (!line) continue;
-        try {
-          const parsed = JSON.parse(line) as {
-            message?: { content?: unknown };
-            done?: boolean;
-          };
-          if (typeof parsed?.message?.content === 'string' && parsed.message.content.length > 0) {
-            accumulatedRaw += parsed.message.content;
-            if (!signal.aborted) {
-              const cleanedPartial = cleanStreamingDraftText(accumulatedRaw);
-              if (cleanedPartial) {
-                onToken?.(cleanedPartial);
-              }
+    try {
+      while (!controller.signal.aborted) {
+        const { value, done } = await reader.read();
+        if (done) {
+          buffer += decoder.decode();
+          break;
+        }
+        if (value) {
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split(/\r?\n/);
+          buffer = lines.pop() ?? '';
+          for (const rawLine of lines) {
+            if (processNdjsonLine(rawLine)) {
+              doneFlag = true;
             }
           }
-          if (parsed?.done === true) {
-            doneFlag = true;
-          }
+        }
+      }
+    } catch (readErr) {
+      if (!timedOut && !controller.signal.aborted) {
+        throw readErr;
+      }
+    } finally {
+      if (controller.signal.aborted) {
+        try {
+          await reader.cancel();
         } catch {
-          // ignore malformed partial line
+          // ignore
         }
       }
     }
 
-    // Flush remaining buffer if not aborted
-    if (!signal.aborted && buffer.trim()) {
-      try {
-        const parsed = JSON.parse(buffer.trim()) as {
-          message?: { content?: unknown };
-          done?: boolean;
-        };
-        if (typeof parsed?.message?.content === 'string' && parsed.message.content.length > 0) {
-          accumulatedRaw += parsed.message.content;
-        }
-        if (parsed?.done === true) {
+    // Flush any remaining complete NDJSON line in buffer (even after 30s timeout)
+    if (buffer.trim()) {
+      for (const remainingLine of buffer.split(/\r?\n/)) {
+        if (processNdjsonLine(remainingLine)) {
           doneFlag = true;
         }
-      } catch {
-        // ignore
       }
-    }
-
-    if (signal.aborted) {
-      try {
-        await reader.cancel();
-      } catch {
-        // ignore
-      }
-      return {
-        completed: false,
-        aborted: true,
-        reachable: true,
-        draft: cleanStreamingDraftText(accumulatedRaw),
-      };
     }
 
     const finalDraft = cleanStreamingDraftText(accumulatedRaw);
     if (finalDraft) {
       onToken?.(finalDraft);
     }
+
+    if (timedOut) {
+      return {
+        completed: Boolean(finalDraft),
+        aborted: true,
+        timedOut: true,
+        reachable: true,
+        draft: finalDraft,
+      };
+    }
+
+    if (controller.signal.aborted) {
+      return {
+        completed: Boolean(finalDraft),
+        aborted: true,
+        timedOut: false,
+        reachable: true,
+        draft: finalDraft,
+      };
+    }
+
     return {
       completed: Boolean(finalDraft) && (doneFlag || accumulatedRaw.length > 0),
       aborted: false,
+      timedOut: false,
       reachable: true,
       draft: finalDraft,
     };
   } catch (err) {
+    // Flush any complete JSON line that arrived before abort/error
+    if (buffer.trim()) {
+      for (const remainingLine of buffer.split(/\r?\n/)) {
+        processNdjsonLine(remainingLine);
+      }
+    }
+    const partialDraft = cleanStreamingDraftText(accumulatedRaw);
     const isAbort =
-      signal.aborted ||
+      timedOut ||
+      controller.signal.aborted ||
       (err instanceof Error && (err.name === 'AbortError' || /abort/i.test(err.message)));
     return {
-      completed: false,
+      completed: timedOut && Boolean(partialDraft),
       aborted: isAbort,
-      reachable: isAbort,
-      draft: cleanStreamingDraftText(accumulatedRaw),
+      timedOut,
+      reachable: reachedServer || (isAbort && Boolean(partialDraft)),
+      draft: partialDraft,
     };
+  } finally {
+    clearTimeout(timer);
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
   }
 }
 
