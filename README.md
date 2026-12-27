@@ -2,7 +2,7 @@
 
 **Live Web App:** [https://localslm.ai.studio](https://localslm.ai.studio)
 
-Aster v3.0 is a calm, 3D soft-claymorphic AI workspace combining a private local Small Language Model (**Ollama `aster:latest`**), an exact offline scientific calculator & function plotter, a private browser-side BM25 document RAG library, and live web-search claim & link verification powered by **Google Cloud Vertex AI ADK (`llm-auditor-30982`)**.
+Aster v3.0 is a private local Small Language Model (**Ollama `aster:latest`**), an exact offline scientific calculator & function plotter, a private browser-side BM25 document RAG library, and live web-search claim & link verification powered by **Google Cloud Vertex AI ADK (`llm-auditor-30982`)**.
 
 ---
 
