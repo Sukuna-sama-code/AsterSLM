@@ -1,8 +1,8 @@
 # Aster v3.0 — Hybrid Local SLM & Google ADK Audited Workspace
 
-**Live Web App:** [https://localslm.ai.studio](https://localslm.ai.studio)
+**Live Web App:** [https://asterslm.onrender.com](https://asterslm.onrender.com)
 
-Aster v3.0 is a calm, 3D soft-claymorphic AI workspace combining a private local Small Language Model (**Ollama `aster:latest`**), an exact offline scientific calculator & function plotter, a private browser-side BM25 document RAG library, and live web-search claim & link verification powered by **Google ADK (`llm-auditor`)** hosted on Render.
+Aster v3.0 is a private local Small Language Model (**Ollama `aster:latest`**), an exact offline scientific calculator & function plotter, a private browser-side BM25 document RAG library, and live web-search claim & link verification powered by **Google ADK (`llm-auditor`)** hosted on Render.
 
 ---
 
@@ -10,7 +10,7 @@ Aster v3.0 is a calm, 3D soft-claymorphic AI workspace combining a private local
 
 ```
 ┌────────────────────────────────────────────────────────────────────────────┐
-│  Aster v3.0 Web & PWA Workspace  (https://localslm.ai.studio)              │
+│  Aster v3.0 Web & PWA Workspace  (https://asterslm.onrender.com)           │
 │  React 19 · TypeScript · Tailwind CSS · KaTeX · Motion                     │
 └──────────────┬─────────────────────────┬───────────────────────────────────┘
                │                         │
@@ -49,7 +49,7 @@ Aster v3.0 is a calm, 3D soft-claymorphic AI workspace combining a private local
    - Up to 5 documents can be selected concurrently to ground chat answers with exact passage citations—files never leave your device.
 
 4. **Settings & Privacy**
-   - Public shareable link card for `https://localslm.ai.studio`.
+   - Public shareable link card for `https://asterslm.onrender.com`.
    - Strict Offline Mode toggle, local chat persistence controls, custom instructions, and explicit opt-in memory notes.
    - Configurable **ADK Auditor Server URL** (defaults to `https://asterslm-auditor.onrender.com`) with one-click **Test Server** check.
 
