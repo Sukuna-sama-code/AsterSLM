@@ -1,70 +1,63 @@
 import React, { useState } from 'react';
-import { Download, Check, Terminal } from 'lucide-react';
+import { Download, Check } from 'lucide-react';
 import { usePWAInstall, useOnlineStatus } from '../hooks/usePWAInstall';
 
 interface PWAInstallBannerProps {
-  onOpenDesktopCli: () => void;
+  onOpenSettings?: () => void;
 }
 
-export const PWAInstallBanner: React.FC<PWAInstallBannerProps> = ({ onOpenDesktopCli }) => {
+export const PWAInstallBanner: React.FC<PWAInstallBannerProps> = () => {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const isOnline = useOnlineStatus();
   const [showIOSModal, setShowIOSModal] = useState(false);
 
   return (
-    <div className="flex items-center gap-3">
+    <div className="flex items-center gap-2.5">
       {!isOnline && (
-        <span className="text-xs text-[#e6c48d] font-mono whitespace-nowrap shrink-0">
-          Offline Ready · Local Cache Active
+        <span className="rounded-full bg-[#FAF0E8] border border-[#E5B5A1]/60 px-3 py-1 text-[11px] text-[#7A4B3C] font-mono whitespace-nowrap shrink-0">
+          Offline Cache Active
         </span>
       )}
 
       {isInstalled ? (
-        <span className="inline-flex items-center gap-1.5 text-xs text-[#b3dec6] whitespace-nowrap shrink-0">
+        <span className="inline-flex items-center gap-1.5 rounded-full clay-pill-sky px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0">
           <Check className="w-3.5 h-3.5" />
-          Installed Offline App
+          Installed App
         </span>
       ) : isInstallable ? (
         <button
           type="button"
           onClick={install}
-          className="inline-flex items-center gap-2 rounded-lg bg-[#b3dec6] px-3.5 py-2 text-xs font-semibold text-[#173124] hover:bg-[#c9edd8] transition-colors whitespace-nowrap shrink-0"
+          className="inline-flex items-center gap-1.5 rounded-full clay-pill-peach px-3.5 py-2 text-xs font-semibold whitespace-nowrap shrink-0"
         >
           <Download className="w-3.5 h-3.5" />
-          Install Offline App
+          Install App
         </button>
       ) : isIOS ? (
         <button
           type="button"
           onClick={() => setShowIOSModal(true)}
-          className="inline-flex items-center gap-2 rounded-lg border border-[#38473f] bg-[#161f1d] px-3.5 py-2 text-xs font-medium text-[#ecf1ec] hover:bg-[#1c2825] transition-colors whitespace-nowrap shrink-0"
+          className="inline-flex items-center gap-1.5 rounded-full clay-btn px-3.5 py-2 text-xs font-medium text-[#2E2930] whitespace-nowrap shrink-0"
         >
-          <Download className="w-3.5 h-3.5 text-[#b3dec6]" />
+          <Download className="w-3.5 h-3.5 text-[#5D89B3]" />
           Install on iOS
         </button>
-      ) : (
-        <button
-          type="button"
-          onClick={onOpenDesktopCli}
-          className="inline-flex items-center gap-2 rounded-lg bg-[#b3dec6] px-3.5 py-2 text-xs font-semibold text-[#173124] hover:bg-[#c9edd8] transition-colors whitespace-nowrap shrink-0"
-        >
-          <Terminal className="w-3.5 h-3.5" />
-          Run Without Browser
-        </button>
-      )}
+      ) : null}
 
       {showIOSModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
-          <div className="w-full max-w-sm rounded-xl border border-[#2a3733] bg-[#161f1d] p-6">
-            <h3 className="text-base font-semibold text-[#ecf1ec]">Install Aster Offline</h3>
-            <p className="mt-2 text-xs leading-relaxed text-[#a2b0a8]">
-              1. Tap the <strong>Share</strong> button in your browser toolbar.<br />
-              2. Select <strong>Add to Home Screen</strong> to launch Aster as a standalone offline app without browser chrome.
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#2E2930]/35 p-4">
+          <div className="w-full max-w-sm rounded-[28px] clay-surface p-6">
+            <h3 className="font-display text-lg font-medium text-[#2E2930]">
+              Install Aster Offline
+            </h3>
+            <p className="mt-2 text-xs leading-relaxed text-[#7E7682]">
+              1. Tap the <strong className="text-[#2E2930]">Share</strong> button in your browser toolbar.<br />
+              2. Select <strong className="text-[#2E2930]">Add to Home Screen</strong> to launch Aster as a standalone offline app.
             </p>
             <button
               type="button"
               onClick={() => setShowIOSModal(false)}
-              className="mt-4 w-full rounded-lg bg-[#b3dec6] py-2 text-xs font-semibold text-[#173124] hover:bg-[#c9edd8]"
+              className="mt-5 w-full rounded-full clay-pill-peach py-2.5 text-xs font-semibold"
             >
               Got it
             </button>

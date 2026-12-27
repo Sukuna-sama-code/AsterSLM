@@ -4,6 +4,7 @@ import dns from 'dns/promises';
 import net from 'net';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
+import { GoogleGenAI } from '@google/genai';
 import {
   ASTER_SYSTEM_PROMPT,
   AUDITOR_CLEAN_STYLE_DIRECTIVE,
@@ -13,6 +14,17 @@ import {
 
 dotenv.config();
 
+function getServerGeminiClient(): GoogleGenAI | null {
+  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+  if (!apiKey || apiKey === 'YOUR_GEMINI_API_KEY' || apiKey.length < 10) {
+    return null;
+  }
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  });
+}
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
@@ -21,9 +33,16 @@ const PORT = parseInt(process.env.PORT || '3000', 10);
 
 app.use(express.json({ limit: '10mb' }));
 
+const DEFAULT_AUDITOR_BRIDGE_URL = 'https://llm-auditor-bridge-819900092087.us-east1.run.app';
+
 // Health check endpoint
 app.get('/api/health', (_req, res) => {
-  res.json({ status: 'ok', engine: 'Aster v3.0 Full-Stack Engine', port: PORT });
+  res.json({
+    status: 'ok',
+    engine: 'Aster v3.0 Full-Stack Engine',
+    port: PORT,
+    defaultBridgeUrl: DEFAULT_AUDITOR_BRIDGE_URL,
+  });
 });
 
 // Live web search helper for real-time web references
@@ -119,10 +138,96 @@ function extractGcpAccessToken(req: express.Request): string {
   return '';
 }
 
+// Server-side Gemini API draft route (POST /api/gemini-draft) using process.env.GEMINI_API_KEY
+// via the @google/genai Interactions API when local Ollama (127.0.0.1:11434) is unreachable.
+// Gracefully returns { ok: false, skipped: true } when no valid key is present so Online Verified
+// Mode seamlessly proceeds directly to the Cloud Run Auditor Bridge.
+app.post('/api/gemini-draft', async (req, res) => {
+  try {
+    const { message, history = [], systemInstruction, context } = req.body || {};
+    if (!message || typeof message !== 'string' || !message.trim()) {
+      return res.status(400).json({ ok: false, error: 'Message is required' });
+    }
+
+    const ai = getServerGeminiClient();
+    if (!ai) {
+      return res.json({
+        ok: false,
+        skipped: true,
+        reply: '',
+        model: '',
+        reason: 'GEMINI_API_KEY is not configured on this server.',
+      });
+    }
+
+    const fullInstruction = [
+      ASTER_SYSTEM_PROMPT,
+      'Answer the user question directly, accurately, and concisely in plain English. ' +
+        'For natural-language math requests, state the exact result clearly in the first sentence.',
+      systemInstruction ? `Additional user instructions: ${String(systemInstruction).trim()}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    const promptSections: string[] = [];
+    if (context && typeof context === 'string' && context.trim()) {
+      promptSections.push(`Reference context from local documents:\n${context.trim()}`);
+    }
+    const recent = Array.isArray(history)
+      ? (history as Array<{ role?: string; content?: string }>).slice(-8)
+      : [];
+    if (recent.length > 0) {
+      const transcript = recent
+        .filter((h) => h && typeof h.content === 'string' && h.content.trim())
+        .map((h) => `${h.role === 'user' ? 'User' : 'Aster'}: ${String(h.content).trim().slice(0, 1500)}`)
+        .join('\n');
+      if (transcript) {
+        promptSections.push(`Recent conversation:\n${transcript}`);
+      }
+    }
+    promptSections.push(`User question: ${message.trim()}`);
+
+    const interaction = await ai.interactions.create({
+      model: 'gemini-helium',
+      input: promptSections.join('\n\n'),
+      system_instruction: fullInstruction,
+      generation_config: { thinking_level: 'low' },
+      store: false,
+    });
+
+    const rawText = typeof interaction.output_text === 'string' ? interaction.output_text.trim() : '';
+    const cleaned = cleanAsterText(rawText);
+    if (!cleaned) {
+      return res.json({
+        ok: false,
+        skipped: true,
+        reply: '',
+        model: '',
+        reason: 'Gemini draft returned empty text.',
+      });
+    }
+
+    return res.json({
+      ok: true,
+      reply: cleaned,
+      model: 'gemini-helium (Cloud Draft)',
+    });
+  } catch (error: unknown) {
+    const err = error as Error;
+    console.warn('Gemini API draft skipped:', err?.message || err);
+    return res.json({
+      ok: false,
+      skipped: true,
+      reply: '',
+      model: '',
+      reason: err?.message || 'Gemini draft unavailable.',
+    });
+  }
+});
+
 // Server-side Cloud Preview Draft route using Vertex AI REST (gemini-2.5-flash:generateContent)
-// with the user's temporary GCP OAuth Bearer token. Never calls @google/genai or GEMINI_API_KEY,
-// and gracefully returns { ok: false, skipped: true } instead of 401 so Online Verified Mode
-// always continues to llm-auditor-30982.
+// with the user's temporary GCP OAuth Bearer token. Gracefully returns { ok: false, skipped: true }
+// instead of 401 so Online Verified Mode always continues to llm-auditor-30982.
 app.post('/api/chat', async (req, res) => {
   try {
     const { message, history = [], systemInstruction, context, webLookup = false } = req.body || {};
@@ -500,14 +605,30 @@ function parseServerAdkSse(rawSse: string) {
         .map((p: any) => p.text)
         .join('')
         .trim();
-    } else if (typeof ev.text === 'string') {
-      text = ev.text.trim();
+    } else {
+      const candidate =
+        ev.revised_answer ||
+        ev.verified_answer ||
+        ev.answer ||
+        (typeof ev.output === 'string' ? ev.output : '') ||
+        ev.text ||
+        '';
+      if (typeof candidate === 'string') {
+        text = candidate.trim();
+      }
     }
     if (!text) continue;
 
     ordered.push({ author, text });
     if (author.includes('critic')) criticParts.push(text);
-    else if (author.includes('reviser') || author.includes('revise')) reviserParts.push(text);
+    else if (
+      author.includes('reviser') ||
+      author.includes('revise') ||
+      typeof ev.revised_answer === 'string' ||
+      typeof ev.verified_answer === 'string'
+    ) {
+      reviserParts.push(text);
+    }
   }
 
   let auditReport = criticParts.join('\n\n').trim();
@@ -798,8 +919,7 @@ app.post('/api/cloud-audit', async (req, res) => {
     } catch (metaErr: any) {
       return res.status(503).json({
         ok: false,
-        error:
-          'Cloud Run metadata authentication is unavailable in this environment. Start Local Auditor Bridge (127.0.0.1:8787) or paste a temporary GCP OAuth token in Settings.',
+        error: `Cloud Run metadata authentication is unavailable in this environment. Use the Cloud Run Auditor Bridge (${DEFAULT_AUDITOR_BRIDGE_URL}) or paste a temporary GCP OAuth token in Settings.`,
         detail: metaErr?.message || undefined,
       });
     }

@@ -1310,29 +1310,6 @@ export function synthesizeOfflineResponse(
     };
   }
 
-  // Model Optimization, Memory, RAM
-  if (
-    lower.includes('optimize') ||
-    lower.includes('faster') ||
-    lower.includes('memory') ||
-    lower.includes('ram') ||
-    lower.includes('speed')
-  ) {
-    return {
-      answer: toPlainEnglishProse(
-        `Here is how to optimize Aster for faster inference and lower memory usage on your laptop:\n\n` +
-        `1. Quantize the Key-Value Cache. By default, language models allocate the attention cache in 16-bit precision. Setting the environment variable OLLAMA_KV_CACHE_TYPE to q8_0 cuts memory usage in half with virtually no loss in precision, saving roughly 320 megabytes on a 4096-token context.\n\n` +
-        `2. Enable Flash Attention. Setting OLLAMA_FLASH_ATTENTION to 1 enables fused attention kernels. This reduces peak working memory by twenty-five to forty percent and accelerates prompt processing.\n\n` +
-        `3. Use Dynamic Context Sizing. Rather than reserving a full 4096-token buffer for every turn, use 1536 tokens for brief conversation exchanges and expand to 4096 tokens only when library documents or reference texts are attached. This speeds up initial response time by more than double.\n\n` +
-        `4. Align Thread Count with Physical Cores. Set CPU threads to match your laptop's physical performance cores, typically between 4 and 8, rather than logical hyperthreads. This prevents CPU cache thrashing.` +
-        memoryContext
-      ),
-      sources: [],
-      tool: null,
-      warning: null,
-    };
-  }
-
   // Running without browser / laptop access
   if (
     lower.includes('without') &&

@@ -1,4 +1,4 @@
-import { AuditMetadata, AuditReference, LinkCheckResult } from '../types';
+import { AuditClaim, AuditMetadata, AuditReference, LinkCheckResult } from '../types';
 import {
   ASTER_SYSTEM_PROMPT,
   AUDITOR_CLEAN_STYLE_DIRECTIVE,
@@ -56,6 +56,58 @@ export function normalizeBridgeUrl(rawUrl?: unknown): string {
   return cleaned || VERTEX_AUDITOR_CONFIG.defaultBridgeUrl;
 }
 
+/**
+ * Startup migration helper: if a saved bridge URL is empty or points to 127.0.0.1 / localhost,
+ * automatically migrate it to the hosted Cloud Run Auditor Bridge URL.
+ */
+export function migrateBridgeUrl(rawUrl?: unknown): string {
+  const cleaned = safeToString(rawUrl).trim().replace(/\/+$/, '');
+  if (!cleaned || /127\.0\.0\.1|localhost/i.test(cleaned)) {
+    return VERTEX_AUDITOR_CONFIG.defaultBridgeUrl;
+  }
+  return cleaned;
+}
+
+function pickFirstNonEmptyText(...values: unknown[]): string {
+  for (const val of values) {
+    if (val === null || val === undefined) continue;
+    if (typeof val === 'string') {
+      const trimmed = val.trim();
+      if (trimmed) return trimmed;
+    } else if (typeof val === 'object' && !Array.isArray(val)) {
+      const nested = val as Record<string, unknown>;
+      const nestedText = pickFirstNonEmptyText(
+        nested?.revised_answer,
+        nested?.revisedAnswer,
+        nested?.verified_answer,
+        nested?.verifiedAnswer,
+        nested?.answer,
+        nested?.output,
+        nested?.text
+      );
+      if (nestedText) return nestedText;
+    }
+  }
+  return '';
+}
+
+/**
+ * Extract the verified assistant answer from any Cloud Run Auditor Bridge or Vertex AI
+ * payload shape: revised_answer || verified_answer || answer || output || text.
+ */
+export function extractVerifiedAnswerFromPayload(data: Record<string, unknown> | null): string {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return '';
+  return pickFirstNonEmptyText(
+    data?.revised_answer,
+    data?.revisedAnswer,
+    data?.verified_answer,
+    data?.verifiedAnswer,
+    data?.answer,
+    data?.output,
+    data?.text
+  );
+}
+
 function sanitizeLinkChecks(raw: unknown): LinkCheckResult[] {
   if (!Array.isArray(raw)) return [];
   const results: LinkCheckResult[] = [];
@@ -104,6 +156,29 @@ function sanitizeReferences(raw: unknown): AuditReference[] {
     }
   }
   return results.slice(0, 16);
+}
+
+function sanitizeClaims(raw: unknown): Array<string | AuditClaim> {
+  if (!Array.isArray(raw)) return [];
+  const results: Array<string | AuditClaim> = [];
+  for (const item of raw) {
+    if (!item) continue;
+    if (typeof item === 'string') {
+      const cleaned = item.trim();
+      if (cleaned) results.push(cleaned);
+    } else if (typeof item === 'object' && !Array.isArray(item)) {
+      const obj = item as Record<string, unknown>;
+      const claimText = safeToString(
+        obj?.claim ?? obj?.statement ?? obj?.text ?? obj?.fact ?? ''
+      ).trim();
+      if (!claimText) continue;
+      const verdict = safeToString(obj?.verdict ?? obj?.status ?? '').trim() || undefined;
+      const justification =
+        safeToString(obj?.justification ?? obj?.reason ?? obj?.evidence ?? '').trim() || undefined;
+      results.push({ claim: claimText, verdict, justification });
+    }
+  }
+  return results.slice(0, 12);
 }
 
 /**
@@ -261,7 +336,7 @@ export function parseAdkSseStream(rawSse: string): {
       }
     }
 
-    // Extract text parts (excluding model internal thoughts)
+    // Extract text parts (excluding model internal thoughts) or top-level answer fields
     let text = '';
     const content = ev.content as
       | { parts?: Array<{ text?: string; thought?: boolean }> }
@@ -272,15 +347,26 @@ export function parseAdkSseStream(rawSse: string): {
         .map((p) => p.text || '')
         .join('')
         .trim();
-    } else if (typeof ev.text === 'string') {
-      text = ev.text.trim();
+    } else {
+      text = extractVerifiedAnswerFromPayload(ev);
     }
 
     if (!text) continue;
     orderedTexts.push({ author, text });
     if (author.includes('critic')) {
       criticParts.push(text);
-    } else if (author.includes('reviser') || author.includes('revise')) {
+    } else if (
+      author.includes('reviser') ||
+      author.includes('revise') ||
+      Boolean(
+        pickFirstNonEmptyText(
+          ev?.revised_answer,
+          ev?.revisedAnswer,
+          ev?.verified_answer,
+          ev?.verifiedAnswer
+        )
+      )
+    ) {
       reviserParts.push(text);
     }
   }
@@ -327,7 +413,7 @@ export async function probeAuditorBridge(
   bridgeUrl: string = VERTEX_AUDITOR_CONFIG.defaultBridgeUrl
 ): Promise<BridgeHealthStatus> {
   const base = normalizeBridgeUrl(bridgeUrl);
-  const timeoutMs = /^https?:\/\/(127\.0\.0\.1|localhost)(:|\/|$)/i.test(base) ? 1400 : 10000;
+  const timeoutMs = /^https?:\/\/(127\.0\.0\.1|localhost)(:|\/|$)/i.test(base) ? 1400 : 15000;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const controller = new AbortController();
@@ -599,6 +685,49 @@ export async function generateVertexPreviewDraftDirect(params: {
   }
 }
 
+/**
+ * Request an initial draft from the server-side Gemini API route (/api/gemini-draft)
+ * using process.env.GEMINI_API_KEY when local Ollama (127.0.0.1:11434) is unreachable.
+ * Returns null cleanly if skipped/unavailable so Online Verified Mode proceeds directly
+ * to the Cloud Run Auditor Bridge.
+ */
+export async function generateGeminiDraftViaServer(params: {
+  message: string;
+  history?: Array<{ role: string; content: string }>;
+  systemInstruction?: string;
+  context?: string;
+}): Promise<{ reply: string; model: string } | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const controller = new AbortController();
+    timer = setTimeout(() => controller.abort(), 45000);
+    const res = await fetch('/api/gemini-draft', {
+      method: 'POST',
+      signal: controller.signal,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        message: params.message,
+        history: params.history || [],
+        systemInstruction: params.systemInstruction,
+        context: params.context,
+      }),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+    if (!data || !data.ok) return null;
+    const cleaned = cleanAsterText(safeToString(data.reply));
+    if (!cleaned) return null;
+    return {
+      reply: cleaned,
+      model: safeToString(data.model).trim() || 'gemini-helium (Cloud Draft)',
+    };
+  } catch {
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 async function callVertexDirectlyFromBrowser(params: {
   question: string;
   draft: string;
@@ -744,6 +873,7 @@ export async function runLlmAuditor(input: RunAuditorInput): Promise<RunAuditorO
   const cachedSessionId = conversationSessionCache.get(conversationId);
 
   // 1. Probe & call Auditor Bridge (defaults to https://llm-auditor-bridge-819900092087.us-east1.run.app)
+  let bridgeErrorReason = '';
   const bridgeHealth = await probeAuditorBridge(bridgeBase);
   if (bridgeHealth.connected || isRemoteHttpsBridge) {
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -773,20 +903,34 @@ export async function runLlmAuditor(input: RunAuditorInput): Promise<RunAuditorO
 
         if (parsedJson && typeof parsedJson === 'object' && !Array.isArray(parsedJson)) {
           const data = parsedJson as Record<string, unknown>;
-          const rawVerified = safeToString(
-            data?.verifiedAnswer ?? data?.verified_answer ?? data?.answer ?? ''
-          ).trim();
-          const rawReport = safeToString(
-            data?.auditReport ?? data?.audit_report ?? data?.report ?? ''
-          ).trim();
-          const okFlag = data?.ok === undefined ? Boolean(rawVerified || rawReport) : Boolean(data.ok);
+          const rawVerified = extractVerifiedAnswerFromPayload(data);
+          const rawReport = pickFirstNonEmptyText(
+            data?.critic_report,
+            data?.criticReport,
+            data?.auditReport,
+            data?.audit_report,
+            data?.report
+          );
+          const rawSummary = pickFirstNonEmptyText(
+            data?.summary,
+            data?.verification_summary,
+            data?.verificationSummary
+          );
+          const parsedClaims = sanitizeClaims(data?.claims ?? data?.verified_claims);
+          const mergedReferences = sanitizeReferences([
+            ...(Array.isArray(data?.references) ? data.references : []),
+            ...(Array.isArray(data?.sources) ? data.sources : []),
+            ...(Array.isArray(data?.links) ? data.links : []),
+            ...(Array.isArray(data?.urls) ? data.urls : []),
+          ]);
+          const okFlag = data?.ok === undefined ? Boolean(rawVerified || rawReport || rawSummary) : Boolean(data.ok);
 
-          if (okFlag && (rawVerified || rawReport)) {
+          if (okFlag && (rawVerified || rawReport || rawSummary)) {
             const sid = safeToString(data?.sessionId ?? data?.session_id).trim();
             if (sid) {
               conversationSessionCache.set(conversationId, sid);
             }
-            const cleanedVerified = cleanAsterText(rawVerified || rawReport);
+            const cleanedVerified = cleanAsterText(rawVerified || rawReport || rawSummary);
             return {
               verifiedAnswer: cleanedVerified || originalDraftForUi,
               audit: {
@@ -794,42 +938,54 @@ export async function runLlmAuditor(input: RunAuditorInput): Promise<RunAuditorO
                 agentName:
                   safeToString(data?.agentName ?? data?.agent_name).trim() ||
                   VERTEX_AUDITOR_CONFIG.agentName,
-                transport: 'local-bridge',
+                transport: isRemoteHttpsBridge ? 'cloud-run' : 'local-bridge',
                 sessionId: sid || undefined,
                 originalDraft: originalDraftForUi,
                 auditReport: cleanAuditReportText(rawReport),
+                critic_report: cleanAuditReportText(rawReport),
+                summary: cleanAuditReportText(rawSummary),
+                claims: parsedClaims,
                 linkChecks: sanitizeLinkChecks(data?.linkChecks ?? data?.link_checks),
-                references: sanitizeReferences(
-                  data?.references ?? data?.sources ?? data?.links
-                ),
+                references: mergedReferences,
+                region:
+                  safeToString(data?.region ?? data?.location).trim() ||
+                  VERTEX_AUDITOR_CONFIG.location,
                 auditedAt:
                   safeToString(data?.auditedAt ?? data?.audited_at).trim() ||
                   new Date().toISOString(),
               },
             };
           }
+        } else if (rawBody.trim() && !rawBody.trim().startsWith('<')) {
+          // Handle plain-text or SSE bridge responses cleanly
+          const sseParsed = parseAdkSseStream(rawBody);
+          const textCandidate = cleanAsterText(
+            sseParsed.verifiedAnswer || sseParsed.auditReport || rawBody
+          );
+          if (textCandidate) {
+            return {
+              verifiedAnswer: textCandidate,
+              audit: {
+                status: 'verified',
+                agentName: VERTEX_AUDITOR_CONFIG.agentName,
+                transport: 'local-bridge',
+                originalDraft: originalDraftForUi,
+                auditReport: sseParsed.auditReport,
+                linkChecks: [],
+                references: sseParsed.references,
+                auditedAt: new Date().toISOString(),
+              },
+            };
+          }
         }
 
-        // Bridge returned 200 OK but with non-JSON or unexpected payload: gracefully fall back to local SLM draft
-        if (!gcpAccessToken) {
-          const errFromObj =
-            parsedJson && typeof parsedJson === 'object' && !Array.isArray(parsedJson)
-              ? safeToString((parsedJson as Record<string, unknown>)?.error).trim()
-              : '';
-          return {
-            verifiedAnswer: originalDraftForUi,
-            audit: {
-              status: 'unverified',
-              agentName: VERTEX_AUDITOR_CONFIG.agentName,
-              transport: 'local-bridge',
-              originalDraft: originalDraftForUi,
-              errorReason:
-                errFromObj ||
-                'Auditor Bridge returned an unexpected response format. Showing local SLM draft.',
-              auditedAt: new Date().toISOString(),
-            },
-          };
-        }
+        const errFromObj =
+          parsedJson && typeof parsedJson === 'object' && !Array.isArray(parsedJson)
+            ? safeToString((parsedJson as Record<string, unknown>)?.error).trim()
+            : '';
+        bridgeErrorReason =
+          errFromObj ||
+          'Auditor Bridge returned an unexpected response format.';
       } else {
         let errMessage = '';
         try {
@@ -841,42 +997,17 @@ export async function runLlmAuditor(input: RunAuditorInput): Promise<RunAuditorO
         } catch {
           // Non-JSON HTML error page (e.g., 502/504 gateway response)
         }
-        if (!gcpAccessToken) {
-          return {
-            verifiedAnswer: originalDraftForUi,
-            audit: {
-              status: 'unverified',
-              agentName: VERTEX_AUDITOR_CONFIG.agentName,
-              transport: 'local-bridge',
-              originalDraft: originalDraftForUi,
-              errorReason:
-                errMessage ||
-                `Auditor Bridge returned HTTP ${res.status}. Showing local SLM draft.`,
-              auditedAt: new Date().toISOString(),
-            },
-          };
-        }
+        bridgeErrorReason =
+          errMessage || `Auditor Bridge returned HTTP ${res.status}.`;
       }
     } catch (err) {
-      if (!gcpAccessToken) {
-        const isAbort =
-          err instanceof Error && (err.name === 'AbortError' || /abort/i.test(err.message));
-        return {
-          verifiedAnswer: originalDraftForUi,
-          audit: {
-            status: 'unverified',
-            agentName: VERTEX_AUDITOR_CONFIG.agentName,
-            transport: 'local-bridge',
-            originalDraft: originalDraftForUi,
-            errorReason: isAbort
-              ? 'Auditor Bridge request timed out. Showing local SLM draft.'
-              : err instanceof Error
-              ? err.message
-              : 'Auditor Bridge request failed. Showing local SLM draft.',
-            auditedAt: new Date().toISOString(),
-          },
-        };
-      }
+      const isAbort =
+        err instanceof Error && (err.name === 'AbortError' || /abort/i.test(err.message));
+      bridgeErrorReason = isAbort
+        ? 'Auditor Bridge request timed out.'
+        : err instanceof Error
+        ? err.message
+        : 'Auditor Bridge request failed.';
     } finally {
       if (timer) clearTimeout(timer);
     }
@@ -961,9 +1092,13 @@ export async function runLlmAuditor(input: RunAuditorInput): Promise<RunAuditorO
           } catch {
             proxyData = null;
           }
-          const rawVerified = safeToString(proxyData?.verifiedAnswer).trim();
-          const rawReport = safeToString(proxyData?.auditReport).trim();
-          if (proxyData?.ok && (rawVerified || rawReport)) {
+          const rawVerified = extractVerifiedAnswerFromPayload(proxyData);
+          const rawReport = pickFirstNonEmptyText(
+            proxyData?.auditReport,
+            proxyData?.audit_report,
+            proxyData?.report
+          );
+          if ((proxyData?.ok === undefined ? Boolean(rawVerified || rawReport) : Boolean(proxyData.ok)) && (rawVerified || rawReport)) {
             const sid = safeToString(proxyData?.sessionId).trim();
             if (sid) {
               conversationSessionCache.set(conversationId, sid);
@@ -1061,10 +1196,14 @@ export async function runLlmAuditor(input: RunAuditorInput): Promise<RunAuditorO
       } catch {
         cloudData = null;
       }
-      const rawVerified = safeToString(cloudData?.verifiedAnswer).trim();
-      const rawReport = safeToString(cloudData?.auditReport).trim();
-      if (cloudData?.ok && (rawVerified || rawReport)) {
-        const sid = safeToString(cloudData?.sessionId).trim();
+      const rawVerified = extractVerifiedAnswerFromPayload(cloudData);
+      const rawReport = pickFirstNonEmptyText(
+        cloudData?.auditReport,
+        cloudData?.audit_report,
+        cloudData?.report
+      );
+      if ((cloudData?.ok === undefined ? Boolean(rawVerified || rawReport) : Boolean(cloudData.ok)) && (rawVerified || rawReport)) {
+        const sid = safeToString(cloudData?.sessionId ?? cloudData?.session_id).trim();
         if (sid) {
           conversationSessionCache.set(conversationId, sid);
         }
@@ -1076,14 +1215,19 @@ export async function runLlmAuditor(input: RunAuditorInput): Promise<RunAuditorO
           audit: {
             status: 'verified',
             agentName:
-              safeToString(cloudData?.agentName).trim() || VERTEX_AUDITOR_CONFIG.agentName,
+              safeToString(cloudData?.agentName ?? cloudData?.agent_name).trim() ||
+              VERTEX_AUDITOR_CONFIG.agentName,
             transport: 'cloud-run',
             sessionId: sid || undefined,
             originalDraft: returnedDraft,
             auditReport: cleanAuditReportText(rawReport),
-            linkChecks: sanitizeLinkChecks(cloudData?.linkChecks),
-            references: sanitizeReferences(cloudData?.references),
-            auditedAt: safeToString(cloudData?.auditedAt).trim() || new Date().toISOString(),
+            linkChecks: sanitizeLinkChecks(cloudData?.linkChecks ?? cloudData?.link_checks),
+            references: sanitizeReferences(
+              cloudData?.references ?? cloudData?.sources ?? cloudData?.links
+            ),
+            auditedAt:
+              safeToString(cloudData?.auditedAt ?? cloudData?.audited_at).trim() ||
+              new Date().toISOString(),
           },
         };
       }
@@ -1094,9 +1238,10 @@ export async function runLlmAuditor(input: RunAuditorInput): Promise<RunAuditorO
         audit: {
           status: 'unverified',
           agentName: VERTEX_AUDITOR_CONFIG.agentName,
-          transport: 'none',
+          transport: bridgeErrorReason ? 'local-bridge' : 'none',
           originalDraft: originalDraftForUi,
           errorReason:
+            bridgeErrorReason ||
             safeToString(errJson?.error).trim() ||
             `Auditor Bridge (${bridgeBase}) is unreachable and Cloud Run auto-audit is unavailable.`,
           auditedAt: new Date().toISOString(),
@@ -1109,15 +1254,17 @@ export async function runLlmAuditor(input: RunAuditorInput): Promise<RunAuditorO
     if (cloudTimer) clearTimeout(cloudTimer);
   }
 
-  // 4. Unreachable & no temporary GCP token configured: gracefully keep local draft
+  // 4. Unreachable & no temporary GCP token configured: gracefully keep draft
   return {
     verifiedAnswer: originalDraftForUi,
     audit: {
       status: 'unverified',
       agentName: VERTEX_AUDITOR_CONFIG.agentName,
-      transport: 'none',
+      transport: bridgeErrorReason ? 'local-bridge' : 'none',
       originalDraft: originalDraftForUi,
-      errorReason: `Auditor Bridge (${bridgeBase}) is unreachable, Cloud Run auto-audit is unavailable, and no temporary GCP OAuth Access Token is configured in Settings or Copilot Setup.`,
+      errorReason:
+        bridgeErrorReason ||
+        `Auditor Bridge (${bridgeBase}) is unreachable, Cloud Run auto-audit is unavailable, and no temporary GCP OAuth Access Token is configured in Settings.`,
       auditedAt: new Date().toISOString(),
     },
   };

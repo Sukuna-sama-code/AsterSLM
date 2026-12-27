@@ -38,6 +38,12 @@ export interface AuditReference {
   url: string;
 }
 
+export interface AuditClaim {
+  claim: string;
+  verdict?: string;
+  justification?: string;
+}
+
 export interface AuditMetadata {
   status: 'verified' | 'unverified';
   agentName: string;
@@ -45,8 +51,15 @@ export interface AuditMetadata {
   sessionId?: string;
   originalDraft?: string;
   auditReport?: string;
+  critic_report?: string;
+  summary?: string;
+  claims?: Array<string | AuditClaim>;
   linkChecks?: LinkCheckResult[];
   references?: AuditReference[];
+  sources?: AuditReference[];
+  links?: AuditReference[];
+  urls?: string[];
+  region?: string;
   errorReason?: string;
   auditedAt?: string;
 }

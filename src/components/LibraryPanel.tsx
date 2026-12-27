@@ -1,7 +1,6 @@
-import React, { useState } from 'react';
-import { Upload, Trash2, BookOpen, ArrowRight } from 'lucide-react';
+import React, { useRef, useState } from 'react';
+import { BookOpen, Upload, Trash2, Check, FileText } from 'lucide-react';
 import { DocumentRecord } from '../types';
-import { chunkDocumentPages } from '../services/asterEngine';
 
 interface LibraryPanelProps {
   documents: DocumentRecord[];
@@ -20,164 +19,177 @@ export const LibraryPanel: React.FC<LibraryPanelProps> = ({
   onDeleteDocument,
   onUseInChat,
 }) => {
-  const [uploadStatus, setUploadStatus] = useState('');
+  const fileRef = useRef<HTMLInputElement>(null);
+  const [status, setStatus] = useState('');
   const [error, setError] = useState('');
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     setError('');
-    setUploadStatus('Reading and indexing locally…');
-
-    if (file.size > 10 * 1024 * 1024 || file.size === 0) {
-      setError('Choose a nonempty PDF or TXT file no larger than 10 MiB.');
-      setUploadStatus('');
-      return;
-    }
+    setStatus(`Indexing ${file.name}...`);
 
     try {
-      const rawText = await file.text();
-      // Split by form-feed or ~2200 char pages
-      let pages = rawText.split('\f').map((p) => p.trim()).filter(Boolean);
-      if (pages.length === 1 && pages[0].length > 2400) {
-        const longText = pages[0];
-        pages = [];
-        for (let i = 0; i < longText.length; i += 2200) {
-          pages.push(longText.slice(i, i + 2200));
-        }
-      }
-      if (pages.length === 0) {
-        throw new Error('The file contains no extractable text.');
+      const text = await file.text();
+      if (!text.trim()) {
+        throw new Error('The uploaded file contains no readable text.');
       }
 
-      const chunks = chunkDocumentPages(pages);
+      const pages = text
+        .split(/\f|\n{3,}/)
+        .map((p) => p.trim())
+        .filter(Boolean);
+
       const newDoc: DocumentRecord = {
-        id: crypto.randomUUID().replace(/-/g, ''),
+        id:
+          typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+            ? crypto.randomUUID().replace(/-/g, '')
+            : 'doc_' + Math.random().toString(36).slice(2, 10) + '_' + Date.now().toString(36),
         name: file.name,
-        pages: pages.length,
-        characters: pages.reduce((acc, p) => acc + p.length, 0),
-        chunks: chunks.length,
+        pages: Math.max(1, pages.length),
+        characters: text.length,
+        chunks: Math.max(1, Math.ceil(text.length / 800)),
         created_at: new Date().toISOString(),
-        rawTextPages: pages,
+        rawTextPages: pages.length > 0 ? pages : [text],
       };
+
       onAddDocument(newDoc);
-      setUploadStatus(`Uploaded ${newDoc.name} (${newDoc.chunks} searchable chunks).`);
-      e.target.value = '';
+      setStatus(`Added ${file.name} (${newDoc.chunks} indexed BM25 chunks).`);
+      if (fileRef.current) fileRef.current.value = '';
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not read document.');
-      setUploadStatus('');
+      setError(err instanceof Error ? err.message : 'Upload failed.');
+      setStatus('');
     }
   };
 
   return (
-    <div className="space-y-7">
-      <div className="flex items-center justify-between border-b border-[#2a3733] pb-5">
+    <div className="space-y-6">
+      <div className="rounded-[28px] clay-surface p-6 md:p-7 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
-          <p className="text-xs font-medium text-[#9fbaa9] tracking-wide">
-            Local FTS5 &amp; BM25 Document Retrieval
+          <p className="text-xs font-semibold uppercase tracking-wider text-[#5A7FA3]">
+            Private Local BM25 + Cosine RAG Library
           </p>
-          <h2 className="mt-1 font-display text-2xl md:text-3xl font-normal text-[#ecf1ec]">
-            A little context, from your files.
+          <h2 className="mt-1.5 font-display text-2xl md:text-3xl font-medium text-[#2E2930]">
+            Your reading, within reach.
           </h2>
-          <p className="mt-1.5 max-w-2xl text-sm text-[#a2b0a8]">
-            Select up to 5 documents to ground your next Chat question. Passages are retrieved locally by BM25 keyword ranking and cited with <code className="text-[#b3dec6]">[1]</code>, <code className="text-[#b3dec6]">[2]</code>.
+          <p className="mt-2 max-w-2xl text-sm text-[#7E7682] leading-relaxed">
+            Upload local text, Markdown, code, or notes. Selected documents stay in your browser and ground chat answers with exact passage citations.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={onUseInChat}
-          className="inline-flex items-center gap-2 rounded-lg bg-[#b3dec6] px-4 py-2 text-xs font-semibold text-[#173124] hover:bg-[#c9edd8] transition-colors whitespace-nowrap shrink-0"
-        >
-          <span>Use Selected in Chat ({selectedIds.length}/5)</span>
-          <ArrowRight className="w-3.5 h-3.5" />
-        </button>
+        <span className="rounded-full clay-pill-sky px-3.5 py-1.5 text-xs font-mono font-medium whitespace-nowrap shrink-0 self-start sm:self-center">
+          {selectedIds.length}/5 selected
+        </span>
       </div>
 
-      {/* Upload Box */}
-      <div className="rounded-xl border border-[#2a3733] bg-[#161f1d] p-5 space-y-3">
-        <label className="block text-xs font-medium text-[#ecf1ec]">
-          Add a local TXT or searchable PDF file to your offline library
-        </label>
-        <div className="flex flex-col sm:flex-row sm:items-center gap-3">
-          <label className="inline-flex items-center gap-2 rounded-lg border border-[#3c5043] bg-[#101716] px-4 py-2.5 text-xs font-medium text-[#ecf1ec] hover:border-[#b3dec6] cursor-pointer transition-colors w-fit">
-            <Upload className="w-4 h-4 text-[#b3dec6]" />
-            <span>Choose local file (.txt, .md, .pdf)</span>
-            <input
-              type="file"
-              accept=".txt,.md,.pdf"
-              onChange={handleFileUpload}
-              className="sr-only"
-            />
+      <div className="rounded-[28px] clay-surface p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="space-y-1">
+          <h3 className="text-sm font-semibold text-[#2E2930]">Add a local document</h3>
+          <p className="text-xs text-[#7E7682]">
+            Accepts .txt, .md, .csv, .json, .py, .js, .ts — indexed instantaneously in your browser.
+          </p>
+        </div>
+        <div className="flex items-center gap-3">
+          <input
+            ref={fileRef}
+            type="file"
+            accept=".txt,.md,.csv,.json,.py,.js,.ts,.log"
+            onChange={handleFileUpload}
+            className="hidden"
+            id="doc-upload-input"
+          />
+          <label
+            htmlFor="doc-upload-input"
+            className="cursor-pointer inline-flex items-center gap-2 rounded-full clay-btn px-4 py-2.5 text-xs font-semibold text-[#2E2930] whitespace-nowrap"
+          >
+            <Upload className="w-3.5 h-3.5 text-[#4D769C]" />
+            Upload File
           </label>
-          <span className="text-xs text-[#7e9186]">
-            700-character overlapping chunks · 100% local indexing · Zero cloud uploads
-          </span>
+          <button
+            type="button"
+            onClick={onUseInChat}
+            className="inline-flex items-center gap-2 rounded-full clay-pill-peach px-5 py-2.5 text-xs font-semibold whitespace-nowrap"
+          >
+            Use in Chat
+          </button>
         </div>
-        {uploadStatus && <p className="text-xs text-[#b3dec6]">{uploadStatus}</p>}
-        {error && <p className="text-xs text-[#f2b6aa]">{error}</p>}
       </div>
 
-      {/* Document List */}
-      <div className="space-y-3">
-        <div className="flex items-center justify-between text-xs text-[#a2b0a8]">
-          <span>{selectedIds.length} of 5 documents selected for Chat RAG context</span>
-          <span>{documents.length} total documents stored locally</span>
+      {status && (
+        <div className="rounded-2xl bg-[#E4EFF8] border border-white/80 px-4 py-3 text-xs font-medium text-[#2A5072]">
+          {status}
         </div>
+      )}
+      {error && (
+        <div className="rounded-2xl bg-[#FAF0E8] border border-[#E5B5A1] px-4 py-3 text-xs font-medium text-[#8E4735]">
+          {error}
+        </div>
+      )}
 
+      <div className="space-y-3">
         {documents.length === 0 ? (
-          <div className="rounded-xl border border-[#2a3733] bg-[#161f1d] p-8 text-center">
-            <BookOpen className="w-6 h-6 text-[#7e9186] mx-auto mb-2" />
-            <p className="text-xs text-[#a2b0a8]">
-              Your local library is empty. Upload a text or PDF document above to get started.
+          <div className="rounded-[28px] clay-surface p-10 text-center space-y-2">
+            <BookOpen className="w-8 h-8 text-[#7FA3C4] mx-auto" />
+            <p className="text-sm font-semibold text-[#2E2930]">No documents yet</p>
+            <p className="text-xs text-[#7E7682]">
+              Upload a local text or Markdown file to test grounded citations.
             </p>
           </div>
         ) : (
-          <div className="space-y-2.5">
-            {documents.map((doc) => {
-              const checked = selectedIds.includes(doc.id);
-              return (
-                <div
-                  key={doc.id}
-                  className={`flex items-start justify-between gap-4 rounded-xl border p-4 transition-colors ${
-                    checked
-                      ? 'border-[#3b5544] bg-[#182620]'
-                      : 'border-[#2a3733] bg-[#161f1d] hover:bg-[#1c2825]'
-                  }`}
-                >
-                  <label className="flex items-start gap-3.5 flex-1 cursor-pointer min-w-0">
-                    <input
-                      type="checkbox"
-                      checked={checked}
-                      onChange={() => onToggleSelect(doc.id)}
-                      disabled={!checked && selectedIds.length >= 5}
-                      className="mt-1 h-4 w-4 accent-[#b3dec6] shrink-0"
-                    />
-                    <div className="min-w-0 flex-1">
-                      <div className="text-sm font-medium text-[#ecf1ec] truncate">
-                        {doc.name}
-                      </div>
-                      <div className="mt-0.5 text-xs text-[#a2b0a8] font-mono tabular-nums">
-                        {doc.pages} {doc.pages === 1 ? 'page' : 'pages'} ·{' '}
-                        {doc.characters.toLocaleString()} characters · {doc.chunks} searchable chunks
-                      </div>
-                      <p className="mt-2 text-xs text-[#7e9186] line-clamp-2">
-                        {doc.rawTextPages[0]?.slice(0, 220)}
-                      </p>
-                    </div>
-                  </label>
+          documents.map((doc) => {
+            const isSelected = selectedIds.includes(doc.id);
+            return (
+              <div
+                key={doc.id}
+                className={`flex flex-col sm:flex-row sm:items-center justify-between gap-4 rounded-[24px] p-5 clay-interactive ${
+                  isSelected
+                    ? 'clay-surface ring-2 ring-[#ADC1D3]/80'
+                    : 'clay-panel'
+                }`}
+              >
+                <div className="flex items-start gap-3.5 min-w-0">
                   <button
                     type="button"
-                    onClick={() => onDeleteDocument(doc.id)}
-                    className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs text-[#a2b0a8] hover:bg-[#2b211e] hover:text-[#f2b6aa] transition-colors shrink-0"
-                    aria-label={`Delete ${doc.name}`}
+                    onClick={() => onToggleSelect(doc.id)}
+                    aria-label={isSelected ? `Deselect ${doc.name}` : `Select ${doc.name}`}
+                    className={`mt-0.5 w-6 h-6 rounded-lg flex items-center justify-center shrink-0 transition-[transform,opacity] duration-150 ease-out ${
+                      isSelected
+                        ? 'clay-pill-sky text-[#243B52]'
+                        : 'clay-inset text-transparent'
+                    }`}
                   >
-                    <Trash2 className="w-3.5 h-3.5" />
-                    <span>Delete</span>
+                    {isSelected && <Check className="w-3.5 h-3.5 stroke-[2.5]" />}
                   </button>
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <FileText className="w-4 h-4 text-[#7FA3C4] shrink-0" />
+                      <h4 className="text-sm font-semibold text-[#2E2930] truncate">{doc.name}</h4>
+                      {isSelected && (
+                        <span className="rounded-full bg-[#DCE8F2] px-2.5 py-0.5 text-[10px] font-semibold text-[#2B5274]">
+                          Active in Chat
+                        </span>
+                      )}
+                    </div>
+                    <p className="mt-1 text-xs font-mono text-[#7E7682] tabular-nums">
+                      {doc.pages} page{doc.pages === 1 ? '' : 's'} · {doc.chunks} chunks ·{' '}
+                      {doc.characters.toLocaleString()} chars
+                    </p>
+                    <p className="mt-2 text-xs text-[#6B6370] line-clamp-2 leading-relaxed">
+                      {doc.rawTextPages[0]?.slice(0, 220)}…
+                    </p>
+                  </div>
                 </div>
-              );
-            })}
-          </div>
+
+                <button
+                  type="button"
+                  onClick={() => onDeleteDocument(doc.id)}
+                  className="self-end sm:self-center inline-flex items-center gap-1.5 rounded-full clay-btn px-3.5 py-2 text-xs font-medium text-[#8E4735] shrink-0"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Delete
+                </button>
+              </div>
+            );
+          })
         )}
       </div>
     </div>

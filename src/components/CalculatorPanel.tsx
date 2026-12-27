@@ -120,37 +120,37 @@ export const CalculatorPanel: React.FC = () => {
   ];
 
   return (
-    <div className="space-y-7">
-      <div className="flex items-center justify-between border-b border-[#2a3733] pb-5">
+    <div className="space-y-6">
+      <div className="rounded-[28px] clay-surface p-6 md:p-7 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
-          <p className="text-xs font-medium text-[#9fbaa9] tracking-wide">
+          <p className="text-xs font-semibold uppercase tracking-wider text-[#5A7FA3]">
             Deterministic Offline Math &amp; Science Engine
           </p>
-          <h2 className="mt-1 font-display text-2xl md:text-3xl font-normal text-[#ecf1ec]">
+          <h2 className="mt-1.5 font-display text-2xl md:text-3xl font-medium text-[#2E2930]">
             For the numbers that matter.
           </h2>
-          <p className="mt-1.5 max-w-2xl text-sm text-[#a2b0a8]">
-            Runs 100% offline without guessing. In Aster v3.0, all five scientific modes (Exact Symbolic, Unit Conversion, Exact Statistics, Bracketed Root Finder, and 401-Sample Function Plotter) are wired and active.
+          <p className="mt-2 max-w-2xl text-sm text-[#7E7682] leading-relaxed">
+            Runs 100% locally without guessing. All five scientific modes — Exact Symbolic, Unit Conversion, Exact Statistics, Bracketed Root Finder, and 401-Sample Function Plotter — are ready at up to 100 digits.
           </p>
         </div>
-        <span className="text-xs font-mono text-[#a2b0a8] whitespace-nowrap shrink-0">
-          Independent of SLM · 15–100 digits
+        <span className="rounded-full clay-pill-sky px-3.5 py-1.5 text-xs font-mono font-medium whitespace-nowrap shrink-0 self-start sm:self-center">
+          15–100 digits
         </span>
       </div>
 
       <form
         onSubmit={handleCalculate}
-        className="rounded-2xl border border-[#2a3733] bg-[#161f1d] p-6 space-y-5"
+        className="rounded-[28px] clay-surface p-6 md:p-7 space-y-5"
       >
         <div>
-          <label htmlFor="science-tool" className="block text-xs font-medium text-[#ecf1ec] mb-2">
+          <label htmlFor="science-tool" className="block text-xs font-semibold text-[#2E2930] mb-2">
             Math &amp; Scientific Tool
           </label>
           <select
             id="science-tool"
             value={mode}
             onChange={(e) => handleModeChange(e.target.value as ScienceMode)}
-            className="w-full rounded-lg border border-[#38473f] bg-[#101716] px-3.5 py-2.5 text-xs text-[#ecf1ec]"
+            className="w-full rounded-2xl clay-inset px-4 py-3 text-xs font-medium text-[#2E2930] focus:outline-none"
           >
             <option value="calculate">Exact &amp; symbolic calculator (algebra, calculus, matrices)</option>
             <option value="convert">Unit conversion (temperature, mechanics, energy, data)</option>
@@ -162,7 +162,7 @@ export const CalculatorPanel: React.FC = () => {
 
         {mode === 'calculate' && (
           <div className="space-y-3">
-            <label htmlFor="expression" className="block text-xs font-medium text-[#ecf1ec]">
+            <label htmlFor="expression" className="block text-xs font-semibold text-[#2E2930]">
               What would you like to calculate?
             </label>
             <textarea
@@ -172,20 +172,22 @@ export const CalculatorPanel: React.FC = () => {
               value={expression}
               onChange={(e) => setExpression(e.target.value)}
               placeholder="e.g. sqrt(2) or solve(x^2 - 2, x)"
-              className="w-full rounded-lg border border-[#3c5043] bg-[#101716] p-3.5 font-mono text-sm text-[#ecf1ec] focus:outline-none focus:border-[#b3dec6]"
+              className="w-full rounded-2xl clay-inset p-4 font-mono text-sm text-[#2E2930] placeholder-[#968D98] focus:outline-none"
             />
-            <p className="text-xs text-[#a2b0a8]">
-              Supports natural log <code className="font-mono text-[#b3dec6]">ln(x)</code>, common log <code className="font-mono text-[#b3dec6]">log10(x)</code>, <code className="font-mono text-[#b3dec6]">factorial(n)</code>, exponents (<code className="font-mono text-[#b3dec6]">^</code> or <code className="font-mono text-[#b3dec6]">**</code>), and exact rationals like <code className="font-mono text-[#b3dec6]">0.1 + 0.2</code> (<code className="font-mono">3/10</code>).
+            <p className="text-xs text-[#7E7682]">
+              Supports natural log <code className="font-mono text-[#4D769C] bg-[#EFE6DF] px-1.5 py-0.5 rounded-md">ln(x)</code>, common log <code className="font-mono text-[#4D769C] bg-[#EFE6DF] px-1.5 py-0.5 rounded-md">log10(x)</code>, <code className="font-mono text-[#4D769C] bg-[#EFE6DF] px-1.5 py-0.5 rounded-md">factorial(n)</code>, exponents (<code className="font-mono text-[#4D769C]">^</code> or <code className="font-mono text-[#4D769C]">**</code>), and exact rationals like <code className="font-mono text-[#4D769C]">0.1 + 0.2</code> (<code className="font-mono">3/10</code>).
             </p>
             <div>
-              <div className="text-[11px] font-medium text-[#7e9186] mb-2">Try an expression</div>
+              <div className="text-[11px] font-semibold uppercase tracking-wider text-[#7E7682] mb-2">
+                Try an expression
+              </div>
               <div className="flex flex-wrap gap-2">
                 {symbolicExamples.map((ex) => (
                   <button
                     key={ex}
                     type="button"
                     onClick={() => setExpression(ex)}
-                    className="rounded-md border border-[#37463c] bg-[#101716] px-2.5 py-1.5 font-mono text-xs text-[#c0cec3] hover:border-[#63836c] hover:text-[#b3dec6] transition-colors whitespace-nowrap"
+                    className="rounded-xl clay-btn px-3 py-1.5 font-mono text-xs text-[#2E2930] whitespace-nowrap"
                   >
                     {ex}
                   </button>
@@ -198,33 +200,33 @@ export const CalculatorPanel: React.FC = () => {
         {mode === 'convert' && (
           <div className="space-y-4">
             <div>
-              <label className="block text-xs font-medium text-[#ecf1ec] mb-1.5">
+              <label className="block text-xs font-semibold text-[#2E2930] mb-1.5">
                 Value to convert
               </label>
               <input
                 type="text"
                 value={convValue}
                 onChange={(e) => setConvValue(e.target.value)}
-                className="w-full rounded-lg border border-[#3c5043] bg-[#101716] px-3.5 py-2 font-mono text-sm text-[#ecf1ec]"
+                className="w-full rounded-2xl clay-inset px-4 py-2.5 font-mono text-sm text-[#2E2930] focus:outline-none"
               />
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
-                <label className="block text-xs font-medium text-[#ecf1ec] mb-1.5">From unit</label>
+                <label className="block text-xs font-semibold text-[#2E2930] mb-1.5">From unit</label>
                 <input
                   type="text"
                   value={fromUnit}
                   onChange={(e) => setFromUnit(e.target.value)}
-                  className="w-full rounded-lg border border-[#3c5043] bg-[#101716] px-3.5 py-2 font-mono text-sm text-[#ecf1ec]"
+                  className="w-full rounded-2xl clay-inset px-4 py-2.5 font-mono text-sm text-[#2E2930] focus:outline-none"
                 />
               </div>
               <div>
-                <label className="block text-xs font-medium text-[#ecf1ec] mb-1.5">To unit</label>
+                <label className="block text-xs font-semibold text-[#2E2930] mb-1.5">To unit</label>
                 <input
                   type="text"
                   value={toUnit}
                   onChange={(e) => setToUnit(e.target.value)}
-                  className="w-full rounded-lg border border-[#3c5043] bg-[#101716] px-3.5 py-2 font-mono text-sm text-[#ecf1ec]"
+                  className="w-full rounded-2xl clay-inset px-4 py-2.5 font-mono text-sm text-[#2E2930] focus:outline-none"
                 />
               </div>
             </div>
@@ -243,7 +245,7 @@ export const CalculatorPanel: React.FC = () => {
                     setFromUnit(preset.f);
                     setToUnit(preset.t);
                   }}
-                  className="rounded-md border border-[#37463c] bg-[#101716] px-2.5 py-1.5 font-mono text-xs text-[#c0cec3] hover:border-[#63836c] hover:text-[#b3dec6] whitespace-nowrap"
+                  className="rounded-xl clay-btn px-3 py-1.5 font-mono text-xs text-[#2E2930] whitespace-nowrap"
                 >
                   {preset.label}
                 </button>
@@ -254,7 +256,7 @@ export const CalculatorPanel: React.FC = () => {
 
         {mode === 'statistics' && (
           <div className="space-y-3">
-            <label className="block text-xs font-medium text-[#ecf1ec]">
+            <label className="block text-xs font-semibold text-[#2E2930]">
               Numbers (separated by commas, spaces, or newlines)
             </label>
             <textarea
@@ -262,7 +264,7 @@ export const CalculatorPanel: React.FC = () => {
               value={statsInput}
               onChange={(e) => setStatsInput(e.target.value)}
               placeholder="1, 2, 3, 4"
-              className="w-full rounded-lg border border-[#3c5043] bg-[#101716] p-3.5 font-mono text-sm text-[#ecf1ec]"
+              className="w-full rounded-2xl clay-inset p-4 font-mono text-sm text-[#2E2930] focus:outline-none"
             />
             <div className="flex flex-wrap gap-2">
               {['1, 2, 3, 4', '0.1, 0.2, 0.3', '10, 20, 35, 50, 85', '-9, -1, 0, 2, 5'].map((sample) => (
@@ -270,7 +272,7 @@ export const CalculatorPanel: React.FC = () => {
                   key={sample}
                   type="button"
                   onClick={() => setStatsInput(sample)}
-                  className="rounded-md border border-[#37463c] bg-[#101716] px-2.5 py-1.5 font-mono text-xs text-[#c0cec3] hover:border-[#63836c] hover:text-[#b3dec6] whitespace-nowrap"
+                  className="rounded-xl clay-btn px-3 py-1.5 font-mono text-xs text-[#2E2930] whitespace-nowrap"
                 >
                   {sample}
                 </button>
@@ -282,19 +284,19 @@ export const CalculatorPanel: React.FC = () => {
         {(mode === 'root' || mode === 'plot') && (
           <div className="space-y-4">
             <div>
-              <label className="block text-xs font-medium text-[#ecf1ec] mb-1.5">
-                Function of <code className="font-mono text-[#b3dec6]">x</code>
+              <label className="block text-xs font-semibold text-[#2E2930] mb-1.5">
+                Function of <code className="font-mono text-[#4D769C]">x</code>
               </label>
               <input
                 type="text"
                 value={funcExpr}
                 onChange={(e) => setFuncExpr(e.target.value)}
-                className="w-full rounded-lg border border-[#3c5043] bg-[#101716] px-3.5 py-2 font-mono text-sm text-[#ecf1ec]"
+                className="w-full rounded-2xl clay-inset px-4 py-2.5 font-mono text-sm text-[#2E2930] focus:outline-none"
               />
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
-                <label className="block text-xs font-medium text-[#ecf1ec] mb-1.5">
+                <label className="block text-xs font-semibold text-[#2E2930] mb-1.5">
                   Lower bound
                 </label>
                 <input
@@ -302,11 +304,11 @@ export const CalculatorPanel: React.FC = () => {
                   step="any"
                   value={lowerBound}
                   onChange={(e) => setLowerBound(e.target.value)}
-                  className="w-full rounded-lg border border-[#3c5043] bg-[#101716] px-3.5 py-2 font-mono text-sm text-[#ecf1ec]"
+                  className="w-full rounded-2xl clay-inset px-4 py-2.5 font-mono text-sm text-[#2E2930] focus:outline-none"
                 />
               </div>
               <div>
-                <label className="block text-xs font-medium text-[#ecf1ec] mb-1.5">
+                <label className="block text-xs font-semibold text-[#2E2930] mb-1.5">
                   Upper bound
                 </label>
                 <input
@@ -314,7 +316,7 @@ export const CalculatorPanel: React.FC = () => {
                   step="any"
                   value={upperBound}
                   onChange={(e) => setUpperBound(e.target.value)}
-                  className="w-full rounded-lg border border-[#3c5043] bg-[#101716] px-3.5 py-2 font-mono text-sm text-[#ecf1ec]"
+                  className="w-full rounded-2xl clay-inset px-4 py-2.5 font-mono text-sm text-[#2E2930] focus:outline-none"
                 />
               </div>
             </div>
@@ -328,7 +330,7 @@ export const CalculatorPanel: React.FC = () => {
                       setLowerBound('0');
                       setUpperBound('1');
                     }}
-                    className="rounded-md border border-[#37463c] bg-[#101716] px-2.5 py-1.5 font-mono text-xs text-[#c0cec3] hover:text-[#b3dec6]"
+                    className="rounded-xl clay-btn px-3 py-1.5 font-mono text-xs text-[#2E2930]"
                   >
                     cos(x) - x on [0, 1]
                   </button>
@@ -339,7 +341,7 @@ export const CalculatorPanel: React.FC = () => {
                       setLowerBound('1');
                       setUpperBound('2');
                     }}
-                    className="rounded-md border border-[#37463c] bg-[#101716] px-2.5 py-1.5 font-mono text-xs text-[#c0cec3] hover:text-[#b3dec6]"
+                    className="rounded-xl clay-btn px-3 py-1.5 font-mono text-xs text-[#2E2930]"
                   >
                     x^3 - x - 2 on [1, 2]
                   </button>
@@ -353,7 +355,7 @@ export const CalculatorPanel: React.FC = () => {
                       setLowerBound('-10');
                       setUpperBound('10');
                     }}
-                    className="rounded-md border border-[#37463c] bg-[#101716] px-2.5 py-1.5 font-mono text-xs text-[#c0cec3] hover:text-[#b3dec6]"
+                    className="rounded-xl clay-btn px-3 py-1.5 font-mono text-xs text-[#2E2930]"
                   >
                     sin(x) on [-10, 10]
                   </button>
@@ -364,7 +366,7 @@ export const CalculatorPanel: React.FC = () => {
                       setLowerBound('-10');
                       setUpperBound('10');
                     }}
-                    className="rounded-md border border-[#37463c] bg-[#101716] px-2.5 py-1.5 font-mono text-xs text-[#c0cec3] hover:text-[#b3dec6]"
+                    className="rounded-xl clay-btn px-3 py-1.5 font-mono text-xs text-[#2E2930]"
                   >
                     sin(x) + 0.35*cos(3*x)
                   </button>
@@ -375,7 +377,7 @@ export const CalculatorPanel: React.FC = () => {
                       setLowerBound('-5');
                       setUpperBound('5');
                     }}
-                    className="rounded-md border border-[#37463c] bg-[#101716] px-2.5 py-1.5 font-mono text-xs text-[#c0cec3] hover:text-[#b3dec6]"
+                    className="rounded-xl clay-btn px-3 py-1.5 font-mono text-xs text-[#2E2930]"
                   >
                     1/x (discontinuity test)
                   </button>
@@ -385,9 +387,9 @@ export const CalculatorPanel: React.FC = () => {
           </div>
         )}
 
-        <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 border-t border-[#2a3733] pt-5">
+        <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 border-t border-[#E6DAD3] pt-5">
           <div>
-            <label htmlFor="precision" className="block text-xs text-[#a2b0a8] mb-1.5">
+            <label htmlFor="precision" className="block text-xs font-medium text-[#7E7682] mb-1.5">
               Decimal precision (15–100 significant digits)
             </label>
             <div className="flex items-center gap-2.5">
@@ -399,15 +401,15 @@ export const CalculatorPanel: React.FC = () => {
                 step={1}
                 value={precision}
                 onChange={(e) => setPrecision(Number(e.target.value))}
-                className="w-24 rounded-lg border border-[#405547] bg-[#101716] px-3 py-2 font-mono text-xs text-[#ecf1ec] tabular-nums"
+                className="w-24 rounded-2xl clay-inset px-3.5 py-2 font-mono text-xs text-[#2E2930] tabular-nums focus:outline-none"
               />
-              <span className="text-xs text-[#7e9186]">significant digits</span>
+              <span className="text-xs text-[#7E7682]">significant digits</span>
             </div>
           </div>
 
           <button
             type="submit"
-            className="inline-flex items-center justify-center gap-2 rounded-lg bg-[#b3dec6] px-5 py-2.5 text-xs font-semibold text-[#173124] hover:bg-[#c9edd8] transition-colors whitespace-nowrap"
+            className="inline-flex items-center justify-center gap-2 rounded-full clay-pill-peach px-6 py-3 text-xs font-semibold whitespace-nowrap"
           >
             <Calculator className="w-4 h-4" />
             Calculate precisely
@@ -418,43 +420,43 @@ export const CalculatorPanel: React.FC = () => {
       {error && (
         <div
           role="alert"
-          className="rounded-xl border border-[#65453c] bg-[#2b211e] px-4 py-3 text-xs text-[#f2b6aa]"
+          className="rounded-2xl border border-[#E5B5A1] bg-[#FAF0E8] px-4 py-3 text-xs font-medium text-[#8E4735]"
         >
           {error}
         </div>
       )}
 
       {result && (
-        <section className="space-y-3 pt-2">
-          <div className="flex items-center justify-between">
-            <h3 className="text-sm font-medium text-[#ecf1ec]">
-              Verified Result · <span className="font-mono text-xs text-[#b3dec6]">{lastLabel}</span>
+        <section className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+            <h3 className="text-sm font-semibold text-[#2E2930]">
+              Verified Result · <span className="font-mono text-xs text-[#4D769C]">{lastLabel}</span>
             </h3>
-            <span className="font-mono text-xs text-[#7e9186] tabular-nums">
+            <span className="font-mono text-xs text-[#7E7682] tabular-nums">
               {result.precision} digits · {result.elapsed_ms} ms
             </span>
           </div>
 
-          <div className="rounded-xl border border-[#2a3733] bg-[#141e18] p-4">
-            <div className="text-[11px] font-medium text-[#b3dec6] mb-1.5">
+          <div className="rounded-[24px] clay-surface p-5">
+            <div className="text-[11px] font-semibold uppercase tracking-wider text-[#5A7FA3] mb-2">
               Exact · Symbolic Representation
             </div>
-            <pre className="whitespace-pre-wrap break-all font-mono text-sm text-[#ecf1ec] tabular-nums">
+            <pre className="whitespace-pre-wrap break-all rounded-2xl clay-inset p-4 font-mono text-sm text-[#2E2930] tabular-nums">
               {result.exact}
             </pre>
           </div>
 
-          <div className="rounded-xl border border-[#2a3733] bg-[#161f1d] p-4">
-            <div className="text-[11px] font-medium text-[#a2b0a8] mb-1.5">
+          <div className="rounded-[24px] clay-surface p-5">
+            <div className="text-[11px] font-semibold uppercase tracking-wider text-[#7E7682] mb-2">
               Decimal · Numerical Evaluation ({result.precision} digits)
             </div>
-            <pre className="whitespace-pre-wrap break-all font-mono text-sm text-[#ecf1ec] tabular-nums">
+            <pre className="whitespace-pre-wrap break-all rounded-2xl clay-inset p-4 font-mono text-sm text-[#2E2930] tabular-nums">
               {result.numeric}
             </pre>
           </div>
 
           {result.warning && (
-            <p className="rounded-lg border border-[#494231] bg-[#242219] px-3.5 py-2.5 text-xs text-[#e6c48d]">
+            <p className="rounded-2xl border border-[#E5B5A1]/70 bg-[#FAF0E8] px-4 py-3 text-xs text-[#7A4B3C]">
               {result.warning}
             </p>
           )}

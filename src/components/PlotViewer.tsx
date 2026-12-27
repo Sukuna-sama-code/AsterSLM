@@ -8,7 +8,7 @@ interface PlotViewerProps {
 export const PlotViewer: React.FC<PlotViewerProps> = ({ plot }) => {
   if (!plot || !Array.isArray(plot.x) || !Array.isArray(plot.y) || plot.x.length !== plot.y.length) {
     return (
-      <figure className="mt-4 rounded-xl border border-[#2a3733] bg-[#161f1d] p-4 text-xs text-[#a2b0a8]">
+      <figure className="mt-4 rounded-3xl clay-panel p-4 text-xs text-[#7E7682]">
         Plot unavailable: invalid sample data.
       </figure>
     );
@@ -24,7 +24,7 @@ export const PlotViewer: React.FC<PlotViewerProps> = ({ plot }) => {
   const valid = points.filter((p): p is [number, number] => p !== null);
   if (valid.length < 2) {
     return (
-      <figure className="mt-4 rounded-xl border border-[#2a3733] bg-[#161f1d] p-4 text-xs text-[#a2b0a8]">
+      <figure className="mt-4 rounded-3xl clay-panel p-4 text-xs text-[#7E7682]">
         Plot unavailable: fewer than two finite real samples on this interval.
       </figure>
     );
@@ -99,34 +99,36 @@ export const PlotViewer: React.FC<PlotViewerProps> = ({ plot }) => {
   });
 
   return (
-    <figure className="mt-4 rounded-xl border border-[#2a3733] bg-[#161f1d] p-4">
-      <svg viewBox="0 0 650 322" role="img" className="w-full h-auto max-h-[340px]">
-        <desc>
-          {plot.label}. Approximate numerical plot with {valid.length} finite samples.
-        </desc>
-        <line x1="66" y1={axisY} x2="616" y2={axisY} stroke="#63796b" strokeWidth="1" />
-        <line x1={axisX} y1="30" x2={axisX} y2="276" stroke="#63796b" strokeWidth="1" />
-        <text x="66" y="298" textAnchor="start" fill="#a2b0a8" className="font-mono text-[11px]">
-          {fmt(actualXMin)}
-        </text>
-        <text x="616" y="298" textAnchor="end" fill="#a2b0a8" className="font-mono text-[11px]">
-          {fmt(actualXMax)}
-        </text>
-        <text x="60" y="276" textAnchor="end" fill="#a2b0a8" className="font-mono text-[11px]">
-          {fmt(actualYMin)}
-        </text>
-        <text x="60" y="40" textAnchor="end" fill="#a2b0a8" className="font-mono text-[11px]">
-          {fmt(actualYMax)}
-        </text>
-        <text x="630" y={axisY + 4} textAnchor="middle" fill="#a2b0a8" className="font-mono text-[11px]">
-          x
-        </text>
-        <text x={axisX} y="18" textAnchor="middle" fill="#a2b0a8" className="font-mono text-[11px]">
-          y
-        </text>
-        <path d={d} fill="none" stroke="#b3dec6" strokeWidth="2" />
-      </svg>
-      <figcaption className="mt-2 text-[11px] text-[#a2b0a8] font-mono">
+    <figure className="mt-4 rounded-[26px] clay-surface p-5">
+      <div className="rounded-2xl clay-inset p-3">
+        <svg viewBox="0 0 650 322" role="img" className="w-full h-auto max-h-[340px]">
+          <desc>
+            {plot.label}. Approximate numerical plot with {valid.length} finite samples.
+          </desc>
+          <line x1="66" y1={axisY} x2="616" y2={axisY} stroke="#BFAEA9" strokeWidth="1.2" />
+          <line x1={axisX} y1="30" x2={axisX} y2="276" stroke="#BFAEA9" strokeWidth="1.2" />
+          <text x="66" y="298" textAnchor="start" fill="#7E7682" className="font-mono text-[11px]">
+            {fmt(actualXMin)}
+          </text>
+          <text x="616" y="298" textAnchor="end" fill="#7E7682" className="font-mono text-[11px]">
+            {fmt(actualXMax)}
+          </text>
+          <text x="60" y="276" textAnchor="end" fill="#7E7682" className="font-mono text-[11px]">
+            {fmt(actualYMin)}
+          </text>
+          <text x="60" y="40" textAnchor="end" fill="#7E7682" className="font-mono text-[11px]">
+            {fmt(actualYMax)}
+          </text>
+          <text x="630" y={axisY + 4} textAnchor="middle" fill="#7E7682" className="font-mono text-[11px]">
+            x
+          </text>
+          <text x={axisX} y="18" textAnchor="middle" fill="#7E7682" className="font-mono text-[11px]">
+            y
+          </text>
+          <path d={d} fill="none" stroke="#5A87B0" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      </div>
+      <figcaption className="mt-3 text-[11px] text-[#7E7682] font-mono">
         f(x) = {plot.label} · {valid.length}/401 finite samples plotted · Discontinuities &amp; poles broken automatically
       </figcaption>
     </figure>

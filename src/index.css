@@ -1,20 +1,36 @@
 @import "tailwindcss";
+@import "katex/dist/katex.min.css";
 
 @layer base {
   :root {
     --font-sans: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
     --font-display: 'Fraunces', Georgia, serif;
-    --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+    --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+
+    --clay-canvas-top: #ECE0DA;
+    --clay-canvas-bottom: #E4D4CC;
+    --clay-surface: #F9F4EF;
+    --clay-surface-elevated: #FFFDFB;
+    --clay-peach: #E5B5A1;
+    --clay-peach-soft: #F2C6B2;
+    --clay-sky: #ADC1D3;
+    --clay-sky-deep: #7FA3C4;
+    --clay-ink: #2E2930;
+    --clay-muted: #7E7682;
   }
 
+  html,
   body {
     font-family: var(--font-sans);
-    background-color: #101716;
-    color: #ecf1ec;
+    background: linear-gradient(160deg, #ECE0DA 0%, #E8D9D2 54%, #E4D4CC 100%);
+    color: #2E2930;
+    min-height: 100%;
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   }
 
-  code, pre, .font-mono {
+  code,
+  pre,
+  .font-mono {
     font-family: var(--font-mono);
     font-variant-numeric: tabular-nums;
   }
@@ -28,17 +44,172 @@
   }
 }
 
+/* 60 FPS Soft Claymorphic Surface System — solid surfaces, zero blur filters, transform/opacity-only hover transitions */
+.clay-surface {
+  background: linear-gradient(155deg, #FFFDFB 0%, #F9F4EF 100%);
+  border: 1px solid #FFFFFF;
+  box-shadow:
+    12px 16px 32px rgba(167, 144, 145, 0.24),
+    -8px -8px 24px rgba(255, 255, 255, 0.85),
+    inset 0 2px 4px rgba(255, 255, 255, 0.9),
+    inset 0 -2px 6px rgba(192, 173, 171, 0.22);
+}
+
+.clay-panel {
+  background-color: #F9F4EF;
+  border: 1px solid #FFFDFB;
+  box-shadow:
+    10px 14px 28px rgba(167, 144, 145, 0.2),
+    -6px -6px 20px rgba(255, 255, 255, 0.82),
+    inset 0 2px 4px rgba(255, 255, 255, 0.9),
+    inset 0 -2px 5px rgba(192, 173, 171, 0.18);
+}
+
+.clay-inset {
+  background-color: #F4ECE6;
+  border: 1px solid rgba(203, 185, 180, 0.45);
+  box-shadow:
+    inset 4px 5px 10px rgba(167, 144, 145, 0.22),
+    inset -4px -4px 10px rgba(255, 255, 255, 0.88);
+}
+
+/* Recessed Neumorphic Studio Tray framing the sidebar and main workspace */
+.clay-tray {
+  background: linear-gradient(155deg, #EADBD4 0%, #E5D4CC 100%);
+  border: 1px solid rgba(255, 253, 251, 0.58);
+  box-shadow:
+    inset 6px 6px 14px rgba(167, 144, 145, 0.22),
+    inset -6px -6px 14px rgba(255, 255, 255, 0.8);
+}
+
+.clay-interactive {
+  transition: transform 150ms ease-out, opacity 150ms ease-out;
+  will-change: transform;
+}
+
+.clay-interactive:hover:not(:disabled) {
+  transform: translateY(-2px);
+}
+
+.clay-interactive:active:not(:disabled) {
+  transform: translateY(0px) scale(0.99);
+}
+
+.clay-pill-peach {
+  background: linear-gradient(145deg, #F2C6B2 0%, #E5B5A1 100%);
+  color: #2E2930;
+  border: 1px solid #FFF5EF;
+  box-shadow:
+    6px 10px 20px rgba(193, 138, 118, 0.3),
+    -4px -4px 14px rgba(255, 255, 255, 0.82),
+    inset 0 2px 3px rgba(255, 255, 255, 0.72),
+    inset 0 -2px 5px rgba(181, 124, 102, 0.28);
+  transition: transform 150ms ease-out, opacity 150ms ease-out;
+}
+
+.clay-pill-peach:hover:not(:disabled) {
+  transform: translateY(-2px);
+  opacity: 0.95;
+}
+
+.clay-pill-peach:active:not(:disabled) {
+  transform: translateY(0px) scale(0.98);
+}
+
+.clay-pill-sky {
+  background: linear-gradient(145deg, #C7D8E6 0%, #ADC1D3 100%);
+  color: #243242;
+  border: 1px solid #F2F7FB;
+  box-shadow:
+    5px 8px 18px rgba(127, 163, 196, 0.28),
+    -4px -4px 12px rgba(255, 255, 255, 0.82),
+    inset 0 2px 3px rgba(255, 255, 255, 0.78),
+    inset 0 -2px 4px rgba(107, 138, 168, 0.25);
+  transition: transform 150ms ease-out, opacity 150ms ease-out;
+}
+
+.clay-pill-sky:hover:not(:disabled) {
+  transform: translateY(-2px);
+  opacity: 0.95;
+}
+
+.clay-pill-sky:active:not(:disabled) {
+  transform: translateY(0px) scale(0.98);
+}
+
+.clay-btn {
+  background: linear-gradient(155deg, #FFFDFB 0%, #F5ECE5 100%);
+  color: #2E2930;
+  border: 1px solid #FFFFFF;
+  box-shadow:
+    5px 8px 16px rgba(167, 144, 145, 0.2),
+    -4px -4px 12px rgba(255, 255, 255, 0.85),
+    inset 0 1px 2px rgba(255, 255, 255, 0.92),
+    inset 0 -2px 4px rgba(192, 173, 171, 0.18);
+  transition: transform 150ms ease-out, opacity 150ms ease-out;
+}
+
+.clay-btn:hover:not(:disabled) {
+  transform: translateY(-1.5px);
+  opacity: 0.94;
+}
+
+.clay-btn:active:not(:disabled) {
+  transform: translateY(0px) scale(0.98);
+}
+
+/* KaTeX typography refinement inside warm alabaster cards */
+.katex {
+  font-size: 1.04em;
+  color: #2E2930;
+}
+
+.katex-display {
+  margin: 0.65rem 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0.45rem 0.75rem;
+  border-radius: 14px;
+  background-color: #F4ECE6;
+}
+
+/* Custom warm claymorphic scrollbar */
 ::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+  width: 7px;
+  height: 7px;
 }
 ::-webkit-scrollbar-track {
-  background: #0c1211;
+  background: #E8DBD4;
 }
 ::-webkit-scrollbar-thumb {
-  background: #2a3733;
-  border-radius: 3px;
+  background: #BFAEA9;
+  border-radius: 999px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #3d524b;
+  background: #8D818E;
+}
+
+.clay-chat-scroll {
+  scroll-behavior: smooth;
+  scrollbar-width: thin;
+  scrollbar-color: #C9B5AE transparent;
+}
+.clay-chat-scroll::-webkit-scrollbar {
+  width: 8px;
+}
+.clay-chat-scroll::-webkit-scrollbar-track {
+  background: rgba(232, 219, 212, 0.5);
+  border-radius: 999px;
+  margin: 6px 0;
+}
+.clay-chat-scroll::-webkit-scrollbar-thumb {
+  background: linear-gradient(180deg, #D2BEB6 0%, #BEA8A1 100%);
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+.clay-chat-scroll::-webkit-scrollbar-thumb:hover {
+  background: linear-gradient(180deg, #C4ACA3 0%, #A9918A 100%);
+  border: 2px solid transparent;
+  background-clip: content-box;
 }
