@@ -85,6 +85,16 @@ export interface AuditMetadata {
   auditedAt?: string;
 }
 
+export interface DraftAuditResult {
+  criticReport: string;
+  claims: AuditClaim[];
+  overallVerdict?: string;
+  agreementCount?: AuditAgreementCount;
+  hasDraftCorrections: boolean;
+  diffSessionId?: string;
+  auditedAt: string;
+}
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
@@ -96,6 +106,9 @@ export interface ChatMessage {
   plot?: PlotData;
   audit?: AuditMetadata;
   localDraft?: string;
+  draftAudit?: DraftAuditResult;
+  draftAuditPending?: boolean;
+  draftAuditError?: string;
   streamStatus?: string;
   isStreaming?: boolean;
   timestamp: string;

@@ -30,6 +30,7 @@ import {
   ChatMessage,
   ConversationRecord,
   DocumentRecord,
+  DraftAuditResult,
   SourceItem,
   WorkspaceTab,
 } from './types';
@@ -205,22 +206,23 @@ export function App() {
 
   /**
    * On-demand Track C ([DRAFT_DIFF_ONLY]):
-   * Runs only the first time the user expands "View Claim & Link Audit Report" on a
-   * verified message where Track A completed a local draft, then caches the parsed result
-   * on that message so closing & reopening the drawer never sends a duplicate /run request.
+   * Runs when the user expands "View Claim & Link Audit Report" on any message with a
+   * non-empty localDraft and no cached draftAudit (regardless of Track B's badge status),
+   * then caches the parsed result on that message so reopening never sends a duplicate /run.
    */
-  const handleRequestDraftDiff = (msg: ChatMessage, msgIdx: number) => {
+  const handleRequestDraftDiff = (msg: ChatMessage, msgIdx: number, forceRetry = false) => {
     const audit = msg?.audit;
     const draftSource = safeToString(msg?.localDraft || audit?.originalDraft).trim();
-    if (
-      !audit ||
-      resolveDisplayAuditStatus(audit) !== 'verified' ||
-      !draftSource ||
-      audit.diffPerformed ||
-      audit.diffPending ||
-      audit.diffError ||
-      inFlightDiffIdsRef.current.has(msg.id)
-    ) {
+    const hasCachedDraftAudit = Boolean(msg?.draftAudit || audit?.diffPerformed);
+    const isCurrentlyAuditing = Boolean(
+      msg?.draftAuditPending || audit?.diffPending || inFlightDiffIdsRef.current.has(msg.id)
+    );
+    const hasPriorError = Boolean(msg?.draftAuditError || audit?.diffError);
+
+    if (!audit || !draftSource || hasCachedDraftAudit || isCurrentlyAuditing) {
+      return;
+    }
+    if (!forceRetry && hasPriorError) {
       return;
     }
 
@@ -233,28 +235,33 @@ export function App() {
         }
       }
     }
-    const verifiedAnswer = cleanAsterText(safeToString(msg.content));
-    const localDraft = cleanAsterText(draftSource);
-    if (!question || !verifiedAnswer || !localDraft) {
-      return;
+    if (!question) {
+      question = 'Evaluate the factual accuracy of Aster’s local draft.';
     }
+
+    const rawAnswerText = cleanAsterText(safeToString(msg.content));
+    const localDraft = cleanAsterText(draftSource);
+    const verifiedAnswer =
+      audit.status === 'unverified' || !rawAnswerText
+        ? 'No verified Track B answer available; grade Aster’s local draft directly for factual accuracy.'
+        : rawAnswerText;
 
     const convIdForPatch = currentConvId;
     const bridgeBase = normalizeBridgeUrl(settings.auditor_bridge_url);
     inFlightDiffIdsRef.current.add(msg.id);
 
-    patchMessageById(convIdForPatch, msg.id, (target) =>
-      target.audit
+    patchMessageById(convIdForPatch, msg.id, (target) => ({
+      ...target,
+      draftAuditPending: true,
+      draftAuditError: undefined,
+      audit: target.audit
         ? {
-            ...target,
-            audit: {
-              ...target.audit,
-              diffPending: true,
-              diffError: undefined,
-            },
+            ...target.audit,
+            diffPending: true,
+            diffError: undefined,
           }
-        : target
-    );
+        : target.audit,
+    }));
 
     void runDraftDiffAudit({
       question,
@@ -264,8 +271,13 @@ export function App() {
     })
       .then((diffRes) => {
         patchMessageById(convIdForPatch, msg.id, (target) => {
-          if (!target.audit) return target;
-          // Strictly preserve Track B's clickable source links under Grounding Verification
+          if (!target.audit) {
+            return {
+              ...target,
+              draftAuditPending: false,
+            };
+          }
+          // Strictly preserve Track B's clickable source links and original critic report
           const preservedReferences = Array.isArray(target.audit.references)
             ? target.audit.references
             : [];
@@ -273,24 +285,45 @@ export function App() {
             target.audit.trackBCriticReport || target.audit.critic_report;
 
           if (!diffRes.ok) {
+            const errMsg =
+              diffRes.errorReason || 'Track C auditor did not return a critic_agent grading report.';
             return {
               ...target,
+              draftAuditPending: false,
+              draftAuditError: errMsg,
               audit: {
                 ...target.audit,
                 diffPending: false,
-                diffError: diffRes.errorReason || 'Draft diff audit did not return a critic report.',
+                diffError: errMsg,
                 references: preservedReferences,
                 trackBCriticReport: preservedTrackBCritic,
               },
             };
           }
 
-          const nextStatus: AuditMetadata['status'] = diffRes.hasDraftCorrections
-            ? 'verified-corrected'
-            : 'verified';
+          const cachedDraftAudit: DraftAuditResult = {
+            criticReport: diffRes.criticReport,
+            claims: diffRes.claims,
+            overallVerdict: diffRes.draftOverallVerdict || undefined,
+            agreementCount: diffRes.agreementCount,
+            hasDraftCorrections: diffRes.hasDraftCorrections,
+            diffSessionId: diffRes.diffSessionId,
+            auditedAt: new Date().toISOString(),
+          };
+
+          // Upgrade badge from Verified -> Verified & Corrected ONLY when Track B was Verified
+          // and Track C flagged issues in Aster's local draft; preserve all other Track B badges.
+          const currentEffectiveStatus = resolveDisplayAuditStatus(target.audit);
+          const nextStatus: AuditMetadata['status'] =
+            currentEffectiveStatus === 'verified' && diffRes.hasDraftCorrections
+              ? 'verified-corrected'
+              : target.audit.status;
 
           return {
             ...target,
+            draftAudit: cachedDraftAudit,
+            draftAuditPending: false,
+            draftAuditError: undefined,
             audit: {
               ...target.audit,
               status: nextStatus,
@@ -300,9 +333,6 @@ export function App() {
               diffSessionId: diffRes.diffSessionId,
               references: preservedReferences,
               trackBCriticReport: preservedTrackBCritic,
-              auditReport: diffRes.criticReport || target.audit.auditReport,
-              critic_report: diffRes.criticReport || target.audit.critic_report,
-              claims: diffRes.claims.length > 0 ? diffRes.claims : target.audit.claims,
               draftOverallVerdict: diffRes.draftOverallVerdict || undefined,
               agreementCount: diffRes.agreementCount,
             },
@@ -310,19 +340,20 @@ export function App() {
         });
       })
       .catch((err) => {
-        patchMessageById(convIdForPatch, msg.id, (target) =>
-          target.audit
+        const errMsg =
+          err instanceof Error ? err.message : 'Track C draft grading request failed unexpectedly.';
+        patchMessageById(convIdForPatch, msg.id, (target) => ({
+          ...target,
+          draftAuditPending: false,
+          draftAuditError: errMsg,
+          audit: target.audit
             ? {
-                ...target,
-                audit: {
-                  ...target.audit,
-                  diffPending: false,
-                  diffError:
-                    err instanceof Error ? err.message : 'Draft diff request failed unexpectedly.',
-                },
+                ...target.audit,
+                diffPending: false,
+                diffError: errMsg,
               }
-            : target
-        );
+            : target.audit,
+        }));
       })
       .finally(() => {
         inFlightDiffIdsRef.current.delete(msg.id);
@@ -1734,10 +1765,21 @@ export function App() {
                                   safeToString(msg?.localDraft || msg?.audit?.originalDraft).trim() ||
                                   undefined
                                 }
+                                draftAudit={msg?.draftAudit}
+                                draftAuditPending={Boolean(
+                                  msg?.draftAuditPending || msg?.audit?.diffPending
+                                )}
+                                draftAuditError={
+                                  safeToString(
+                                    msg?.draftAuditError || msg?.audit?.diffError
+                                  ).trim() || undefined
+                                }
                                 verifiedAnswer={safeToString(msg?.content)}
                                 elapsedMs={msg?.elapsedMs}
                                 onOpenSettings={() => setActiveTab('settings')}
-                                onRequestDraftDiff={() => handleRequestDraftDiff(msg, msgIdx)}
+                                onRequestDraftDiff={(forceRetry) =>
+                                  handleRequestDraftDiff(msg, msgIdx, forceRetry)
+                                }
                               />
                             )}
 
