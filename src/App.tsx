@@ -16,10 +16,13 @@ import {
   ExternalLink,
   ShieldCheck,
   ShieldAlert,
-  Eye,
-  EyeOff,
+  AlertTriangle,
+  Link2,
   Copy,
   X,
+  GitCompare,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
 import {
   AsterSettings,
@@ -46,19 +49,20 @@ import { ClaySceneBackground } from './components/ClaySceneBackground';
 import { MathMessageRenderer } from './components/MathMessageRenderer';
 import asterInfinityLogo from './assets/images/aster_infinity_logo_1798362940798.jpg';
 import {
+  AUDITOR_CONFIG,
   BridgeHealthStatus,
-  VERTEX_AUDITOR_CONFIG,
-  generateGeminiDraftViaServer,
-  generateVertexPreviewDraftDirect,
+  containsUrl,
   isSafeHttpUrl,
   migrateBridgeUrl,
   normalizeBridgeUrl,
   parseExplicitDraftPrompt,
   probeAuditorBridge,
+  resolveDisplayAuditStatus,
+  runBlindAdkVerification,
+  runDraftDiffAudit,
   runLlmAuditor,
   safeToString,
-  sanitizeGcpToken,
-  verifyGcpAccessToken,
+  streamLocalOllamaDraft,
 } from './services/auditorService';
 
 const INITIAL_DOCUMENTS: DocumentRecord[] = [
@@ -100,7 +104,7 @@ const DEFAULT_SETTINGS: AsterSettings = {
   dynamic_ctx: true,
   cpu_threads: 6,
   keep_alive: '5m',
-  auditor_bridge_url: VERTEX_AUDITOR_CONFIG.defaultBridgeUrl,
+  auditor_bridge_url: AUDITOR_CONFIG.defaultBridgeUrl,
 };
 
 export function App() {
@@ -170,54 +174,159 @@ export function App() {
   ]);
   const [copiedShareUrl, setCopiedShareUrl] = useState(false);
   const [showShareModal, setShowShareModal] = useState(false);
+  const [expandedDraftIds, setExpandedDraftIds] = useState<Record<string, boolean>>({});
 
-  // Vertex AI ADK LLM Auditor (llm-auditor-30982) state — temporary token held strictly in React memory
-  const [gcpAccessToken, setGcpAccessToken] = useState('');
-  const [showGcpToken, setShowGcpToken] = useState(false);
-  const [copiedGcloudCmd, setCopiedGcloudCmd] = useState(false);
-  const [tokenVerifyState, setTokenVerifyState] = useState<{
-    status: 'idle' | 'verifying' | 'valid' | 'error';
-    message: string;
-    sessionId?: string;
-  }>({ status: 'idle', message: '' });
-
-  const handleChangeGcpAccessToken = (raw: string) => {
-    setGcpAccessToken(sanitizeGcpToken(raw));
-    setTokenVerifyState({ status: 'idle', message: '' });
-  };
-
-  const handleVerifyGcpToken = async () => {
-    const clean = sanitizeGcpToken(gcpAccessToken);
-    if (!clean) {
-      setTokenVerifyState({
-        status: 'error',
-        message: 'Paste a token from `gcloud auth print-access-token` first.',
-      });
-      return;
-    }
-    setTokenVerifyState({
-      status: 'verifying',
-      message: 'Testing direct browser connection to Vertex AI :query...',
-    });
-    const result = await verifyGcpAccessToken(clean);
-    if (result.ok) {
-      setTokenVerifyState({
-        status: 'valid',
-        message: result.message,
-        sessionId: result.sessionId,
-      });
-    } else {
-      setTokenVerifyState({
-        status: 'error',
-        message: result.message,
-      });
-    }
-  };
+  // Render ADK LLM Auditor server health state
   const [bridgeStatus, setBridgeStatus] = useState<BridgeHealthStatus>({
     connected: false,
     authReady: false,
   });
   const [probingBridge, setProbingBridge] = useState(false);
+  const inFlightDiffIdsRef = useRef<Set<string>>(new Set());
+
+  const patchMessageById = (
+    convId: string | null,
+    msgId: string,
+    updater: (msg: ChatMessage) => ChatMessage
+  ) => {
+    setMessages((prev) => prev.map((m) => (m.id === msgId ? updater(m) : m)));
+    setConversations((prev) =>
+      prev.map((c) => {
+        const matchesConv = convId ? c.id === convId : c.messages.some((m) => m.id === msgId);
+        if (!matchesConv) return c;
+        return {
+          ...c,
+          updated_at: new Date().toISOString(),
+          messages: c.messages.map((m) => (m.id === msgId ? updater(m) : m)),
+        };
+      })
+    );
+  };
+
+  /**
+   * On-demand Track C ([DRAFT_DIFF_ONLY]):
+   * Runs only the first time the user expands "View Claim & Link Audit Report" on a
+   * verified message where Track A completed a local draft, then caches the parsed result
+   * on that message so closing & reopening the drawer never sends a duplicate /run request.
+   */
+  const handleRequestDraftDiff = (msg: ChatMessage, msgIdx: number) => {
+    const audit = msg?.audit;
+    if (
+      !audit ||
+      resolveDisplayAuditStatus(audit) !== 'verified' ||
+      !audit.originalDraft?.trim() ||
+      audit.diffPerformed ||
+      audit.diffPending ||
+      audit.diffError ||
+      inFlightDiffIdsRef.current.has(msg.id)
+    ) {
+      return;
+    }
+
+    let question = safeToString(audit.auditedQuestion).trim();
+    if (!question) {
+      for (let i = msgIdx - 1; i >= 0; i--) {
+        if (messages[i]?.role === 'user' && safeToString(messages[i]?.content).trim()) {
+          question = safeToString(messages[i].content).trim();
+          break;
+        }
+      }
+    }
+    const verifiedAnswer = cleanAsterText(safeToString(msg.content));
+    const localDraft = cleanAsterText(safeToString(audit.originalDraft));
+    if (!question || !verifiedAnswer || !localDraft) {
+      return;
+    }
+
+    const convIdForPatch = currentConvId;
+    const bridgeBase = normalizeBridgeUrl(settings.auditor_bridge_url);
+    inFlightDiffIdsRef.current.add(msg.id);
+
+    patchMessageById(convIdForPatch, msg.id, (target) =>
+      target.audit
+        ? {
+            ...target,
+            audit: {
+              ...target.audit,
+              diffPending: true,
+              diffError: undefined,
+            },
+          }
+        : target
+    );
+
+    void runDraftDiffAudit({
+      question,
+      verifiedAnswer,
+      localDraft,
+      bridgeUrl: bridgeBase,
+    })
+      .then((diffRes) => {
+        patchMessageById(convIdForPatch, msg.id, (target) => {
+          if (!target.audit) return target;
+          // Strictly preserve Track B's clickable source links under Grounding Verification
+          const preservedReferences = Array.isArray(target.audit.references)
+            ? target.audit.references
+            : [];
+          const preservedTrackBCritic =
+            target.audit.trackBCriticReport || target.audit.critic_report;
+
+          if (!diffRes.ok) {
+            return {
+              ...target,
+              audit: {
+                ...target.audit,
+                diffPending: false,
+                diffError: diffRes.errorReason || 'Draft diff audit did not return a critic report.',
+                references: preservedReferences,
+                trackBCriticReport: preservedTrackBCritic,
+              },
+            };
+          }
+
+          const nextStatus: AuditMetadata['status'] = diffRes.hasDraftCorrections
+            ? 'verified-corrected'
+            : 'verified';
+
+          return {
+            ...target,
+            audit: {
+              ...target.audit,
+              status: nextStatus,
+              diffPending: false,
+              diffPerformed: true,
+              diffError: undefined,
+              diffSessionId: diffRes.diffSessionId,
+              references: preservedReferences,
+              trackBCriticReport: preservedTrackBCritic,
+              auditReport: diffRes.criticReport || target.audit.auditReport,
+              critic_report: diffRes.criticReport || target.audit.critic_report,
+              claims: diffRes.claims.length > 0 ? diffRes.claims : target.audit.claims,
+              draftOverallVerdict: diffRes.draftOverallVerdict || undefined,
+              agreementCount: diffRes.agreementCount,
+            },
+          };
+        });
+      })
+      .catch((err) => {
+        patchMessageById(convIdForPatch, msg.id, (target) =>
+          target.audit
+            ? {
+                ...target,
+                audit: {
+                  ...target.audit,
+                  diffPending: false,
+                  diffError:
+                    err instanceof Error ? err.message : 'Draft diff request failed unexpectedly.',
+                },
+              }
+            : target
+        );
+      })
+      .finally(() => {
+        inFlightDiffIdsRef.current.delete(msg.id);
+      });
+  };
 
   const generateId = (): string => {
     if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -230,9 +339,23 @@ export function App() {
     return 'id_' + Math.random().toString(36).slice(2, 10) + '_' + Date.now().toString(36);
   };
 
-  const PUBLIC_SHARE_URL = 'https://localslm.ai.studio';
+  const getShareableUrl = (): string => {
+    if (typeof window !== 'undefined' && window.location?.origin) {
+      const origin = window.location.origin.replace(/\/+$/, '');
+      const host = window.location.hostname.toLowerCase();
+      const isAiStudioSandbox =
+        host === 'aistudio.google.com' ||
+        host.endsWith('.aistudio.google.com') ||
+        /^ais-(dev|pre)-/i.test(host) ||
+        (host.endsWith('.run.app') && host.includes('ais-'));
+      if (!isAiStudioSandbox && /^https?:\/\//i.test(origin)) {
+        return origin;
+      }
+    }
+    return 'https://localslm.ai.studio';
+  };
 
-  const getShareableUrl = () => PUBLIC_SHARE_URL;
+  const shareableUrl = getShareableUrl();
 
   const handleCopyShareUrl = () => {
     const url = getShareableUrl();
@@ -347,13 +470,13 @@ export function App() {
     probeLocalRuntime();
     if (!settings.offline_mode) {
       checkAuditorBridge(migratedUrl).then((status) => {
-        // Auto-retry once on startup (15s timeout each) if Cloud Run bridge is waking from cold start
+        // Auto-retry once on startup if the Render ADK server is waking from cold start
         if (!cancelled && !status.connected) {
           retryTimer = setTimeout(() => {
             if (!cancelled) {
               checkAuditorBridge(migratedUrl);
             }
-          }, 2500);
+          }, 3000);
         }
       });
     }
@@ -403,7 +526,9 @@ export function App() {
     }
 
     setChatBusy(true);
-    setChatStatusText(isOffline ? 'Computing locally (Offline Mode)...' : 'Generating local SLM draft...');
+    setChatStatusText(
+      isOffline ? 'Computing locally (Offline Mode)...' : AUDITOR_CONFIG.researchingStatusMessage
+    );
     if (overridePrompt === undefined) setChatInput('');
 
     try {
@@ -436,6 +561,39 @@ export function App() {
           .join('\n\n');
       }
 
+      const buildSystemPrompt = () =>
+        [
+          ASTER_SYSTEM_PROMPT,
+          settings.custom_instructions?.trim()
+            ? `User instructions: ${settings.custom_instructions.trim()}`
+            : '',
+          settings.memory_enabled && settings.memory_text?.trim()
+            ? `User memory notes: ${settings.memory_text.trim()}`
+            : '',
+          contextSnippet ? `Reference document passages:\n${contextSnippet}` : '',
+        ]
+          .filter(Boolean)
+          .join('\n\n');
+
+      const persistFinalConversation = (finalMsgs: ChatMessage[]) => {
+        if (!settings.save_chats) return;
+        const convId = activeConvId;
+        const title =
+          conversations.find((c) => c.id === convId)?.title ||
+          cleanAsterText(text).slice(0, 64);
+        const updatedConv: ConversationRecord = {
+          id: convId,
+          title,
+          updated_at: new Date().toISOString(),
+          messages: finalMsgs,
+        };
+        setCurrentConvId(convId);
+        setConversations((prev) => [
+          updatedConv,
+          ...prev.filter((c) => c.id !== convId),
+        ]);
+      };
+
       let finalAnswer = '';
       let usedTool: string | null = null;
       let usedWarning: string | null = null;
@@ -444,28 +602,31 @@ export function App() {
       let usedModel = settings.preferred_model;
       let usedAudit: AuditMetadata | undefined = undefined;
 
-      const isCloudPreviewHost =
-        typeof window !== 'undefined' &&
-        !['localhost', '127.0.0.1', '[::1]'].includes(window.location.hostname.toLowerCase());
-
-      // Helper to query local Ollama on 127.0.0.1:11434 when available
+      // Helper to query local Ollama on 127.0.0.1:11434 (used in Strict Offline Mode)
       const queryLocalOllama = async (): Promise<string | null> => {
-        if (!ollamaConnected) return null;
+        let reachable = ollamaConnected;
+        if (!reachable) {
+          try {
+            const pController = new AbortController();
+            const pTimer = setTimeout(() => pController.abort(), 1200);
+            const pRes = await fetch('http://127.0.0.1:11434/api/tags', {
+              signal: pController.signal,
+            });
+            clearTimeout(pTimer);
+            if (pRes.ok) {
+              reachable = true;
+              setOllamaConnected(true);
+            }
+          } catch {
+            return null;
+          }
+        }
+        if (!reachable) return null;
+
         try {
           const oController = new AbortController();
-          const oTimer = setTimeout(() => oController.abort(), 300000);
-          const sysPrompt = [
-            ASTER_SYSTEM_PROMPT,
-            settings.custom_instructions?.trim()
-              ? `User instructions: ${settings.custom_instructions.trim()}`
-              : '',
-            settings.memory_enabled && settings.memory_text?.trim()
-              ? `User memory notes: ${settings.memory_text.trim()}`
-              : '',
-            contextSnippet ? `Reference document passages:\n${contextSnippet}` : '',
-          ]
-            .filter(Boolean)
-            .join('\n\n');
+          const oTimer = setTimeout(() => oController.abort(), 90000);
+          const sysPrompt = buildSystemPrompt();
 
           const oRes = await fetch('http://127.0.0.1:11434/api/chat', {
             method: 'POST',
@@ -497,34 +658,9 @@ export function App() {
             }
           }
         } catch {
-          // Local Ollama unavailable
+          setOllamaConnected(false);
         }
         return null;
-      };
-
-      // Helper for Cloud Preview ONLY: generate a substantive draft DIRECTLY from the browser
-      // via Vertex AI REST (gemini-2.5-flash:generateContent) using the user's temporary GCP OAuth2 token.
-      // Never routes Authorization headers through server.ts (Cloud Run overwrites Authorization).
-      const fetchCloudPreviewDraft = async (): Promise<{
-        reply: string;
-        model: string;
-        webSources: SourceItem[];
-      } | null> => {
-        const cleanToken = sanitizeGcpToken(gcpAccessToken);
-        if (!cleanToken) return null;
-        const directDraft = await generateVertexPreviewDraftDirect({
-          message: text,
-          accessToken: cleanToken,
-          history: updatedHistory.slice(-8).map((m) => ({ role: m.role, content: m.content })),
-          systemInstruction: settings.custom_instructions || undefined,
-          context: contextSnippet || undefined,
-        });
-        if (!directDraft) return null;
-        return {
-          reply: directDraft.reply,
-          model: directDraft.model,
-          webSources: [],
-        };
       };
 
       // 1. Check if user explicitly supplied "User Question: ... Draft LLM Answer: ..." in Online Mode
@@ -542,8 +678,7 @@ export function App() {
         usedPlot = offRes.plot;
         usedModel = 'aster-exact:sympy';
       } else if (isOffline) {
-        // STRICT OFFLINE MODE
-        // On local desktop (127.0.0.1 / localhost): 100% local to 127.0.0.1:11434, zero external calls.
+        // STRICT OFFLINE MODE: 100% local to 127.0.0.1:11434, zero external calls.
         const ollamaReply = await queryLocalOllama();
         if (ollamaReply) {
           finalAnswer = ollamaReply;
@@ -554,133 +689,217 @@ export function App() {
           usedTool = offRes.tool;
           usedWarning = offRes.warning;
           finalSources = offRes.sources;
-        } else if (isCloudPreviewHost && gcpAccessToken.trim()) {
-          // Inside AI Studio cloud preview ONLY when user pasted a temporary GCP OAuth token
-          setChatStatusText('Generating Vertex AI preview draft directly from browser...');
-          const previewDraft = await fetchCloudPreviewDraft();
-          if (previewDraft) {
-            finalAnswer = previewDraft.reply;
-            usedModel = previewDraft.model;
-          } else {
-            const offRes = synthesizeOfflineResponse(text, docSources, settings, messages);
-            finalAnswer = offRes.answer;
-            usedTool = offRes.tool;
-            usedWarning = offRes.warning;
-          }
         } else {
-          // Local desktop with ollama.exe stopped (or Cloud Preview without token): clear connection notice
           const offRes = synthesizeOfflineResponse(text, docSources, settings, messages);
           finalAnswer = offRes.answer;
           usedTool = offRes.tool;
           usedWarning =
             offRes.warning ||
-            'Local Ollama runtime (http://127.0.0.1:11434) is not running. Start E:\\AsterRuntime\\ollama.exe or Start_Aster.cmd.';
+            'Local Ollama runtime (http://127.0.0.1:11434) is not running. Start ollama.exe or switch to Online Verified Mode.';
         }
-      } else {
-        // ONLINE VERIFIED MODE: Generate (or accept) draft, then verify via llm-auditor-30982
-        let auditQuestion = text;
-        let draftAnswer = '';
-
-        if (explicitDraft) {
-          auditQuestion = explicitDraft.question;
-          draftAnswer = cleanAsterText(explicitDraft.draft);
-          usedModel = `${settings.preferred_model} (supplied draft)`;
-        } else {
-          // Step A: Prefer local Ollama SLM draft on the user's device
-          const ollamaDraft = await queryLocalOllama();
-          if (ollamaDraft) {
-            draftAnswer = ollamaDraft;
-            usedModel = settings.preferred_model;
-          } else {
-            // Step B: Local Ollama is unreachable -> generate a real initial draft via
-            // server-side Gemini API (process.env.GEMINI_API_KEY) or pasted Vertex token,
-            // or proceed directly to the Cloud Run Auditor Bridge with the user's question.
-            setChatStatusText('Generating initial draft via Gemini API...');
-            const serverGeminiDraft = await generateGeminiDraftViaServer({
-              message: text,
-              history: updatedHistory.slice(-8).map((m) => ({
-                role: m.role,
-                content: safeToString(m.content),
-              })),
-              systemInstruction: settings.custom_instructions || undefined,
-              context: contextSnippet || undefined,
-            });
-            if (serverGeminiDraft) {
-              draftAnswer = serverGeminiDraft.reply;
-              usedModel = serverGeminiDraft.model;
-            } else if (isCloudPreviewHost && gcpAccessToken.trim()) {
-              setChatStatusText('Generating Vertex AI preview draft via gemini-2.5-flash...');
-              const previewDraft = await fetchCloudPreviewDraft();
-              if (previewDraft) {
-                draftAnswer = previewDraft.reply;
-                usedModel = previewDraft.model;
-                if (previewDraft.webSources.length > 0) {
-                  finalSources = [...finalSources, ...previewDraft.webSources];
-                }
-              }
-            }
-          }
-        }
-
-        // Step C: Always send to Vertex AI ADK llm-auditor-30982 (7365486557471440896):
-        // Uses Cloud Run Auditor Bridge -> Direct Browser Vertex (if token pasted) -> Automatic Cloud Run /api/cloud-audit.
-        setChatStatusText(
-          !draftAnswer
-            ? 'Querying & auditing directly via llm-auditor-30982...'
-            : 'Auditing claims & links via llm-auditor-30982...'
-        );
+      } else if (explicitDraft) {
+        // Explicit user-supplied draft audit prompt
+        setChatStatusText(AUDITOR_CONFIG.researchingStatusMessage);
+        const draftAnswer = cleanAsterText(explicitDraft.draft);
+        usedModel = `${settings.preferred_model} (supplied draft)`;
         let auditRes: Awaited<ReturnType<typeof runLlmAuditor>>;
         try {
           auditRes = await runLlmAuditor({
-            question: auditQuestion,
+            question: explicitDraft.question,
             draft: draftAnswer,
             conversationId: activeConvId,
             bridgeUrl: normalizeBridgeUrl(settings.auditor_bridge_url),
-            gcpAccessToken,
-            history: updatedHistory.slice(-8).map((m) => ({
-              role: m.role,
-              content: safeToString(m.content),
-            })),
-            systemInstruction: settings.custom_instructions || undefined,
-            context: contextSnippet || undefined,
           });
         } catch (auditErr) {
           auditRes = {
             verifiedAnswer: draftAnswer,
             audit: {
               status: 'unverified',
-              agentName: VERTEX_AUDITOR_CONFIG.agentName,
+              agentName: AUDITOR_CONFIG.agentName,
               transport: 'none',
               originalDraft: draftAnswer,
               errorReason:
                 auditErr instanceof Error
                   ? auditErr.message
-                  : 'Auditor bridge failed unexpectedly. Showing draft response.',
+                  : 'Auditor server failed unexpectedly. Showing supplied draft.',
+              auditedAt: new Date().toISOString(),
+            },
+          };
+        }
+        usedAudit = auditRes?.audit ?? undefined;
+        if (
+          auditRes?.audit?.status === 'verified' ||
+          auditRes?.audit?.status === 'unverified-no-sources' ||
+          auditRes?.audit?.status === 'unverified-check-report' ||
+          auditRes?.audit?.status === 'grounded-verdict-missing' ||
+          auditRes?.audit?.status === 'incomplete'
+        ) {
+          const verifiedText = cleanAsterText(safeToString(auditRes?.verifiedAnswer));
+          const agentLabel =
+            safeToString(auditRes?.audit?.agentName).trim() || AUDITOR_CONFIG.agentName;
+          finalAnswer = verifiedText || draftAnswer;
+          usedModel = `${usedModel} -> ${agentLabel}`;
+          setBridgeStatus({ connected: true, authReady: true, agent: agentLabel });
+        } else {
+          finalAnswer = draftAnswer;
+        }
+      } else {
+        // ONLINE VERIFIED MODE: "Blind Parallel Race + Background Diff" hybrid pipeline
+        const assistantMsgId = generateId();
+        const bridgeBase = normalizeBridgeUrl(settings.auditor_bridge_url);
+        const hasUrl = containsUrl(text);
+        const initialPill = hasUrl
+          ? AUDITOR_CONFIG.researchingStatusMessage
+          : AUDITOR_CONFIG.localDraftStatusMessage;
+
+        const livePlaceholder: ChatMessage = {
+          id: assistantMsgId,
+          role: 'assistant',
+          content: '',
+          model: hasUrl ? AUDITOR_CONFIG.agentName : settings.preferred_model,
+          streamStatus: initialPill,
+          isStreaming: true,
+          timestamp: new Date().toISOString(),
+        };
+        setMessages([...updatedHistory, livePlaceholder]);
+
+        let trackBSettled = false;
+        let trackACompleted = false;
+        let trackADraft = '';
+        let wakeUpTimer: ReturnType<typeof setTimeout> | undefined;
+        const trackAController = new AbortController();
+
+        const updateLivePlaceholder = (updater: (msg: ChatMessage) => ChatMessage) => {
+          setMessages((prev) => prev.map((m) => (m.id === assistantMsgId ? updater(m) : m)));
+        };
+
+        // Track A (Local Speculative Draft — Ollama): skip completely if message contains a URL
+        if (!hasUrl) {
+          const sysPrompt = buildSystemPrompt();
+          const ollamaHistory = updatedHistory
+            .slice(-8)
+            .map((m) => ({ role: m.role, content: m.content }));
+
+          void streamLocalOllamaDraft({
+            model: settings.preferred_model,
+            systemPrompt: sysPrompt,
+            history: ollamaHistory,
+            responseTokens: settings.response_tokens,
+            hasDocSources: docSources.length > 0,
+            signal: trackAController.signal,
+            onToken: (partialDraft) => {
+              if (trackBSettled) return;
+              updateLivePlaceholder((msg) => ({
+                ...msg,
+                content: partialDraft,
+                streamStatus: AUDITOR_CONFIG.localDraftStatusMessage,
+              }));
+            },
+          })
+            .then((trackARes) => {
+              if (trackBSettled || trackARes.aborted) return;
+
+              if (trackARes.completed && trackARes.draft.trim()) {
+                trackACompleted = true;
+                trackADraft = trackARes.draft.trim();
+                setOllamaConnected(true);
+                updateLivePlaceholder((msg) => ({
+                  ...msg,
+                  content: trackADraft,
+                  streamStatus: AUDITOR_CONFIG.localDraftStatusMessage,
+                }));
+                // If Track B is still pending a few seconds after Track A finishes, show wake-up status
+                wakeUpTimer = setTimeout(() => {
+                  if (!trackBSettled) {
+                    updateLivePlaceholder((msg) => ({
+                      ...msg,
+                      streamStatus: AUDITOR_CONFIG.wakeUpStatusMessage,
+                    }));
+                  }
+                }, 3500);
+              } else {
+                // Ollama unreachable or failed fast: silently mark unavailable (no error banner)
+                if (!trackARes.reachable) {
+                  setOllamaConnected(false);
+                }
+                updateLivePlaceholder((msg) => ({
+                  ...msg,
+                  streamStatus: AUDITOR_CONFIG.researchingStatusMessage,
+                }));
+              }
+            })
+            .catch(() => {
+              if (trackBSettled) return;
+              setOllamaConnected(false);
+              updateLivePlaceholder((msg) => ({
+                ...msg,
+                streamStatus: AUDITOR_CONFIG.researchingStatusMessage,
+              }));
+            });
+        }
+
+        // Track B (Blind Independent Verification — Render): sends ONLY raw user message
+        let trackBRes: Awaited<ReturnType<typeof runBlindAdkVerification>>;
+        try {
+          trackBRes = await runBlindAdkVerification({
+            question: text,
+            conversationId: activeConvId,
+            bridgeUrl: bridgeBase,
+          });
+        } catch (trackBErr) {
+          trackBRes = {
+            ok: false,
+            verifiedAnswer: '',
+            audit: {
+              status: 'unverified',
+              agentName: AUDITOR_CONFIG.agentName,
+              transport: 'none',
+              errorReason:
+                trackBErr instanceof Error
+                  ? trackBErr.message
+                  : 'Auditor server failed unexpectedly.',
               auditedAt: new Date().toISOString(),
             },
           };
         }
 
-        usedAudit = auditRes?.audit ?? null;
-        if (auditRes?.audit?.status === 'verified') {
-          const verifiedText = cleanAsterText(safeToString(auditRes?.verifiedAnswer));
-          const agentLabel =
-            safeToString(auditRes?.audit?.agentName).trim() || VERTEX_AUDITOR_CONFIG.agentName;
-          finalAnswer = verifiedText || cleanAsterText(draftAnswer);
-          if (draftAnswer) {
-            usedModel = `${usedModel} -> ${agentLabel}`;
-          } else if (
-            auditRes?.audit?.transport === 'cloud-run' &&
-            safeToString(auditRes?.audit?.originalDraft).trim()
-          ) {
-            usedModel = `gemini-2.5-flash (Cloud Run) -> ${agentLabel}`;
-          } else {
-            usedModel = agentLabel;
-          }
+        // Track B has finished: cancel wake-up timer and abort Track A if still streaming
+        trackBSettled = true;
+        if (wakeUpTimer) clearTimeout(wakeUpTimer);
+        if (!trackACompleted) {
+          trackAController.abort();
+        }
+
+        const trackBSucceeded =
+          trackBRes.audit.status === 'verified' ||
+          trackBRes.audit.status === 'unverified-no-sources' ||
+          trackBRes.audit.status === 'unverified-check-report' ||
+          trackBRes.audit.status === 'grounded-verdict-missing' ||
+          trackBRes.audit.status === 'incomplete';
+        const verifiedText = cleanAsterText(safeToString(trackBRes.verifiedAnswer));
+        const agentLabel =
+          safeToString(trackBRes.audit.agentName).trim() || AUDITOR_CONFIG.agentName;
+
+        if (trackBSucceeded && verifiedText) {
+          finalAnswer = verifiedText;
+          usedModel = trackACompleted ? `${settings.preferred_model} -> ${agentLabel}` : agentLabel;
           usedWarning = null;
-        } else if (draftAnswer.trim()) {
-          // Gracefully preserve local/Gemini draft with Unverified notice
-          finalAnswer = cleanAsterText(draftAnswer);
+          usedAudit = {
+            ...trackBRes.audit,
+            originalDraft: trackACompleted ? trackADraft : undefined,
+            auditedQuestion: text,
+          };
+          setBridgeStatus({ connected: true, authReady: true, agent: agentLabel });
+        } else if (trackACompleted && trackADraft) {
+          // Track B failed: gracefully preserve Track A's completed draft with Unverified badge
+          finalAnswer = trackADraft;
+          usedModel = settings.preferred_model;
+          usedAudit = {
+            ...trackBRes.audit,
+            status: 'unverified',
+            originalDraft: trackADraft,
+            auditedQuestion: text,
+          };
         } else if (docSources.length > 0) {
           const offRes = synthesizeOfflineResponse(text, docSources, settings, messages);
           finalAnswer = offRes.answer;
@@ -688,15 +907,49 @@ export function App() {
           usedWarning = offRes.warning;
           usedPlot = offRes.plot;
           if (offRes.sources.length > 0) finalSources = offRes.sources;
+          usedAudit = {
+            ...trackBRes.audit,
+            status: 'unverified',
+          };
         } else {
-          finalAnswer =
-            `Unable to reach local Ollama (127.0.0.1:11434) or the Cloud Run Auditor Bridge (${normalizeBridgeUrl(
-              settings.auditor_bridge_url
-            )}) to answer "${text.trim()}". Please verify your connection or retry in a moment.`;
+          finalAnswer = `Unable to reach local Ollama (127.0.0.1:11434) or the ADK Auditor server (${bridgeBase}) to answer "${text.trim()}". The free Render instance may still be waking up — please retry in a few seconds.`;
           usedWarning =
-            safeToString(auditRes?.audit?.errorReason).trim() ||
-            'Auditor Bridge and local Ollama runtime are currently unreachable.';
+            safeToString(trackBRes.audit.errorReason).trim() ||
+            'ADK Auditor server and local Ollama runtime are currently unreachable.';
+          usedAudit = {
+            ...trackBRes.audit,
+            status: 'unverified',
+          };
         }
+
+        const elapsedMs = Math.max(12, Math.round(performance.now() - started));
+        const wordCount = finalAnswer.split(/\s+/).length;
+        const tokPerSec = Number(
+          ((wordCount * 1.3) / Math.max(0.15, elapsedMs / 1000)).toFixed(1)
+        );
+
+        const finalizedAssistantMsg: ChatMessage = {
+          id: assistantMsgId,
+          role: 'assistant',
+          content: cleanAsterText(finalAnswer),
+          model: usedModel,
+          tool: usedTool,
+          warning: usedWarning ? cleanAsterText(usedWarning) : null,
+          sources: finalSources,
+          plot: usedPlot,
+          audit: usedAudit,
+          isStreaming: false,
+          streamStatus: undefined,
+          timestamp: new Date().toISOString(),
+          elapsedMs,
+          tokensPerSec: tokPerSec,
+        };
+
+        const finalMessages = [...updatedHistory, finalizedAssistantMsg];
+        setMessages(finalMessages);
+        persistFinalConversation(finalMessages);
+
+        return;
       }
 
       if (!finalAnswer || !finalAnswer.trim()) {
@@ -728,24 +981,7 @@ export function App() {
 
       const finalMessages = [...updatedHistory, assistantMsg];
       setMessages(finalMessages);
-
-      if (settings.save_chats) {
-        const convId = activeConvId;
-        const title =
-          conversations.find((c) => c.id === convId)?.title ||
-          cleanAsterText(text).slice(0, 64);
-        const updatedConv: ConversationRecord = {
-          id: convId,
-          title,
-          updated_at: new Date().toISOString(),
-          messages: finalMessages,
-        };
-        setCurrentConvId(convId);
-        setConversations((prev) => [
-          updatedConv,
-          ...prev.filter((c) => c.id !== convId),
-        ]);
-      }
+      persistFinalConversation(finalMessages);
     } catch (err) {
       setChatError(
         err instanceof Error
@@ -920,7 +1156,7 @@ export function App() {
             <button
               type="button"
               onClick={handleToggleOfflineMode}
-              title="Click to toggle between Online Verified Mode (llm-auditor-30982) and Strict Offline Mode"
+              title="Click to toggle between Online Verified Mode (Render ADK Auditor) and Strict Offline Mode"
               className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold ${
                 settings.offline_mode
                   ? 'clay-btn text-[#7A4B3C]'
@@ -939,30 +1175,16 @@ export function App() {
               <button
                 type="button"
                 onClick={() => setActiveTab('settings')}
-                title="Configure Auditor Bridge, Cloud Run Auto-Audit, or temporary GCP Access Token"
+                title="Configure Render ADK Auditor Server URL"
                 className="hidden md:inline-flex items-center gap-1.5 rounded-full clay-btn px-3 py-1.5 text-[11px] font-mono text-[#6A626F]"
               >
                 <ShieldCheck
                   className={`w-3.5 h-3.5 ${
-                    bridgeStatus.connected ||
-                    gcpAccessToken.trim() ||
-                    (typeof window !== 'undefined' &&
-                      window.location.hostname !== 'localhost' &&
-                      window.location.hostname !== '127.0.0.1')
-                      ? 'text-[#4D769C]'
-                      : 'text-[#C28162]'
+                    bridgeStatus.connected ? 'text-[#4D769C]' : 'text-[#C28162]'
                   }`}
                 />
                 <span>
-                  {bridgeStatus.connected
-                    ? 'Cloud Bridge Ready'
-                    : gcpAccessToken.trim()
-                    ? 'Preview Token Active'
-                    : typeof window !== 'undefined' &&
-                      window.location.hostname !== 'localhost' &&
-                      window.location.hostname !== '127.0.0.1'
-                    ? 'Cloud Auto-Audit'
-                    : 'Setup Auditor'}
+                  {bridgeStatus.connected ? 'ADK Auditor Ready' : 'ADK Auditor (Cold Standby)'}
                 </span>
               </button>
             )}
@@ -1151,7 +1373,7 @@ export function App() {
               <button
                 type="button"
                 onClick={() => setShowShareModal(true)}
-                title="Share https://localslm.ai.studio"
+                title={`Share ${shareableUrl}`}
                 className="inline-flex items-center gap-1.5 rounded-full clay-btn px-4 py-2 text-xs font-semibold text-[#2E2930] whitespace-nowrap shrink-0"
               >
                 <Share2 className="w-3.5 h-3.5 text-[#5D89B3]" />
@@ -1187,7 +1409,7 @@ export function App() {
                         <button
                           type="button"
                           onClick={handleToggleOfflineMode}
-                          title="Toggle between Online Verified Mode (llm-auditor-30982) and Strict Offline Mode (100% local)"
+                          title="Toggle between Online Verified Mode (Render ADK Auditor) and Strict Offline Mode (100% local)"
                           className={`inline-flex items-center gap-2 rounded-full px-3.5 py-1.5 text-[11px] font-semibold ${
                             settings.offline_mode ? 'clay-btn text-[#7A4B3C]' : 'clay-pill-sky text-[#213B54]'
                           }`}
@@ -1201,7 +1423,7 @@ export function App() {
                             {settings.offline_mode ? 'Strict Offline Mode' : 'Online Verified Mode'}
                           </span>
                           <span className="text-[10px] font-mono opacity-80">
-                            {settings.offline_mode ? '(Switch On)' : '· llm-auditor-30982'}
+                            {settings.offline_mode ? '(Switch On)' : '· ADK Auditor'}
                           </span>
                         </button>
                       </div>
@@ -1226,7 +1448,9 @@ export function App() {
                           ref={chatScrollRef}
                           className="flex-1 min-h-0 overflow-y-auto scroll-smooth clay-chat-scroll pr-1.5 sm:pr-2.5 pb-2 space-y-5"
                         >
-                        {messages.map((msg) => (
+                        {messages.map((msg, msgIdx) => {
+                          const displayAuditStatus = resolveDisplayAuditStatus(msg.audit);
+                          return (
                           <article key={msg.id} className="space-y-2">
                             <div className="flex flex-wrap items-center gap-2 text-xs text-[#7E7682] px-1">
                               <span
@@ -1241,17 +1465,62 @@ export function App() {
                               <span className="font-semibold text-[#2E2930]">
                                 {msg.role === 'user' ? 'You' : 'Aster'}
                               </span>
-                              {msg.audit?.status === 'verified' && (
-                                <span className="inline-flex items-center gap-1 rounded-full clay-pill-sky px-2.5 py-0.5 text-[10px] font-semibold">
+                              {msg.isStreaming && msg.streamStatus && (
+                                <span className="inline-flex items-center gap-1.5 rounded-full clay-pill-sky px-2.5 py-0.5 text-[10px] font-semibold text-[#213B54] animate-pulse">
+                                  <ShieldCheck className="w-3 h-3 shrink-0" />
+                                  <span>{msg.streamStatus}</span>
+                                </span>
+                              )}
+                              {!msg.isStreaming && displayAuditStatus === 'verified' && (
+                                <span className="inline-flex items-center gap-1 rounded-full bg-[#DCF0E4] border border-[#B2DEC4] text-[#1E6641] px-2.5 py-0.5 text-[10px] font-semibold">
                                   <ShieldCheck className="w-3 h-3" />
                                   <span>
-                                    Verified by LLM Auditor ·{' '}
+                                    Verified by ADK Auditor ·{' '}
                                     {safeToString(msg.audit?.agentName).trim() ||
-                                      VERTEX_AUDITOR_CONFIG.agentName}
+                                      AUDITOR_CONFIG.agentName}
                                   </span>
                                 </span>
                               )}
-                              {msg.audit?.status === 'unverified' && (
+                              {!msg.isStreaming && displayAuditStatus === 'verified-corrected' && (
+                                <span className="inline-flex items-center gap-1 rounded-full bg-[#D8F0EA] border border-[#9AD5C7] text-[#175B4E] px-2.5 py-0.5 text-[10px] font-semibold">
+                                  <ShieldCheck className="w-3 h-3" />
+                                  <span>
+                                    Verified &amp; Corrected by ADK ·{' '}
+                                    {safeToString(msg.audit?.agentName).trim() ||
+                                      AUDITOR_CONFIG.agentName}
+                                  </span>
+                                </span>
+                              )}
+                              {!msg.isStreaming && displayAuditStatus === 'unverified-no-sources' && (
+                                <span className="inline-flex items-center gap-1 rounded-full bg-[#FBF0DA] border border-[#E2C285] px-2.5 py-0.5 text-[10px] font-semibold text-[#7A531D]">
+                                  <AlertTriangle className="w-3 h-3 text-[#B47A24]" />
+                                  <span>Unverified · No Web Sources</span>
+                                </span>
+                              )}
+                              {!msg.isStreaming && displayAuditStatus === 'unverified-check-report' && (
+                                <span className="inline-flex items-center gap-1 rounded-full bg-[#FBF0DA] border border-[#E2C285] px-2.5 py-0.5 text-[10px] font-semibold text-[#7A531D]">
+                                  <AlertTriangle className="w-3 h-3 text-[#B47A24]" />
+                                  <span>Unverified · Check Report</span>
+                                </span>
+                              )}
+                              {!msg.isStreaming && displayAuditStatus === 'grounded-verdict-missing' && (
+                                <span className="inline-flex items-center gap-1 rounded-full bg-[#EFE8E2] border border-[#D8C9BE] px-2.5 py-0.5 text-[10px] font-semibold text-[#5C545E]">
+                                  <Link2 className="w-3 h-3 text-[#5A7A99]" />
+                                  <span>Grounded · Verdict Missing</span>
+                                </span>
+                              )}
+                              {!msg.isStreaming && displayAuditStatus === 'incomplete' && (
+                                <span className="inline-flex items-center gap-1 rounded-full bg-[#FAF0E8] border border-[#E5B5A1]/80 px-2.5 py-0.5 text-[10px] font-semibold text-[#8E4735]">
+                                  <ShieldAlert className="w-3 h-3" />
+                                  <span>
+                                    Audit Incomplete
+                                    {safeToString(msg.audit?.overallVerdict).trim()
+                                      ? ` · ${safeToString(msg.audit?.overallVerdict).trim()}`
+                                      : ''}
+                                  </span>
+                                </span>
+                              )}
+                              {!msg.isStreaming && displayAuditStatus === 'unverified' && (
                                 <span className="inline-flex items-center gap-1 rounded-full bg-[#FAF0E8] border border-[#E5B5A1]/70 px-2.5 py-0.5 text-[10px] font-semibold text-[#8E4735]">
                                   <ShieldAlert className="w-3 h-3" />
                                   <span>Unverified</span>
@@ -1281,7 +1550,13 @@ export function App() {
                                   : 'rounded-[26px] rounded-tl-md clay-surface px-5 py-4 text-[#2E2930]'
                               }`}
                             >
-                              <MathMessageRenderer content={safeToString(msg?.content)} />
+                              {msg.isStreaming && !safeToString(msg?.content).trim() ? (
+                                <span className="text-sm text-[#7E7682] italic">
+                                  {msg.streamStatus || AUDITOR_CONFIG.researchingStatusMessage}
+                                </span>
+                              ) : (
+                                <MathMessageRenderer content={safeToString(msg?.content)} />
+                              )}
                             </div>
 
                             {msg?.warning && (
@@ -1290,12 +1565,63 @@ export function App() {
                               </p>
                             )}
 
-                            {msg?.audit && (
+                            {!msg.isStreaming &&
+                              msg?.audit?.originalDraft &&
+                              (displayAuditStatus === 'verified' ||
+                                displayAuditStatus === 'verified-corrected' ||
+                                displayAuditStatus === 'unverified-no-sources' ||
+                                displayAuditStatus === 'unverified-check-report' ||
+                                displayAuditStatus === 'grounded-verdict-missing') && (
+                                <div className="ml-8 mt-2 space-y-2">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setExpandedDraftIds((prev) => ({
+                                        ...prev,
+                                        [msg.id]: !prev[msg.id],
+                                      }))
+                                    }
+                                    className="inline-flex items-center gap-1.5 rounded-full clay-btn px-3 py-1.5 text-[11px] font-semibold text-[#4D6478]"
+                                  >
+                                    <GitCompare className="w-3.5 h-3.5 text-[#5D89B3]" />
+                                    <span>Compare with Aster&apos;s local draft</span>
+                                    {expandedDraftIds[msg.id] ? (
+                                      <ChevronUp className="w-3.5 h-3.5 text-[#7E7682]" />
+                                    ) : (
+                                      <ChevronDown className="w-3.5 h-3.5 text-[#7E7682]" />
+                                    )}
+                                  </button>
+                                  {expandedDraftIds[msg.id] && (
+                                    <div className="rounded-[20px] clay-panel p-4 space-y-2">
+                                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                                        <span className="font-semibold uppercase tracking-wider text-[#7E7682]">
+                                          Aster&apos;s Local Draft ({settings.preferred_model})
+                                        </span>
+                                        {msg.audit.agreementCount &&
+                                          msg.audit.agreementCount.total > 0 && (
+                                            <span className="font-mono text-[10px] px-2 py-0.5 rounded-full bg-[#E4ECEF] border border-[#C6D6DD] text-[#2F4E5E] font-semibold tabular-nums">
+                                              {msg.audit.agreementCount.accurate}/
+                                              {msg.audit.agreementCount.total} claims matched
+                                            </span>
+                                          )}
+                                      </div>
+                                      <div className="rounded-2xl clay-inset p-3.5 text-xs text-[#5C545E] leading-relaxed whitespace-pre-wrap">
+                                        <MathMessageRenderer
+                                          content={safeToString(msg.audit.originalDraft)}
+                                        />
+                                      </div>
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+
+                            {!msg.isStreaming && msg?.audit && (
                               <AuditReportDrawer
                                 audit={msg.audit}
                                 verifiedAnswer={safeToString(msg?.content)}
                                 elapsedMs={msg?.elapsedMs}
                                 onOpenSettings={() => setActiveTab('settings')}
+                                onRequestDraftDiff={() => handleRequestDraftDiff(msg, msgIdx)}
                               />
                             )}
 
@@ -1355,15 +1681,16 @@ export function App() {
                               </div>
                             )}
                           </article>
-                        ))}
-                        {chatBusy && (
+                          );
+                        })}
+                        {chatBusy && !messages.some((m) => m.isStreaming) && (
                           <article className="space-y-2">
                             <div className="flex flex-wrap items-center gap-2 text-xs text-[#7E7682] px-1">
                               <span className="w-7 h-7 rounded-xl clay-pill-sky grid place-items-center text-[11px] font-bold text-[#243B52]">
                                 A
                               </span>
                               <span className="font-semibold text-[#2E2930]">Aster</span>
-                              {chatStatusText.includes('llm-auditor') ? (
+                              {chatStatusText.toLowerCase().includes('auditor') ? (
                                 <span className="inline-flex items-center gap-1.5 rounded-full clay-pill-sky px-3 py-1 text-[11px] font-semibold animate-pulse">
                                   <ShieldCheck className="w-3.5 h-3.5" />
                                   <span>{chatStatusText}</span>
@@ -1375,8 +1702,8 @@ export function App() {
                               )}
                             </div>
                             <div className="ml-8 rounded-[24px] clay-panel px-5 py-3.5 text-sm text-[#7E7682] italic">
-                              {chatStatusText.includes('llm-auditor')
-                                ? 'Checking factual claims, citations, and live HTTP link status against Google Search...'
+                              {chatStatusText.toLowerCase().includes('auditor')
+                                ? 'Checking factual claims, citations, and references via Render ADK (critic_agent + reviser_agent)...'
                                 : 'Formulating response...'}
                             </div>
                           </article>
@@ -1429,7 +1756,7 @@ export function App() {
                         Your space. Your choices.
                       </h2>
                       <p className="mt-2 max-w-2xl text-sm text-[#7E7682] leading-relaxed">
-                        Settings, conversations, and library documents stay on your machine. Toggle Strict Offline Mode anytime or verify claims via your deployed Vertex AI ADK agent.
+                        Settings, conversations, and library documents stay on your machine. Toggle Strict Offline Mode anytime or verify claims via your deployed Google ADK Auditor backend on Render.
                       </p>
                     </div>
 
@@ -1445,13 +1772,13 @@ export function App() {
                         </span>
                       </div>
                       <p className="text-xs text-[#7E7682]">
-                        Share Aster v3.0 with anyone directly — Online Verified Mode connects automatically via the Cloud Run Auditor Bridge.
+                        Share Aster v3.0 with anyone directly — Online Verified Mode connects automatically via the Render ADK Auditor server.
                       </p>
                       <div className="flex flex-wrap items-center gap-2.5">
                         <input
                           type="text"
                           readOnly
-                          value={PUBLIC_SHARE_URL}
+                          value={shareableUrl}
                           aria-label="Public Shareable URL"
                           className="flex-1 min-w-[220px] rounded-2xl clay-inset px-4 py-2.5 font-mono text-xs text-[#2E2930] focus:outline-none"
                         />
@@ -1473,7 +1800,7 @@ export function App() {
                           )}
                         </button>
                         <a
-                          href={PUBLIC_SHARE_URL}
+                          href={shareableUrl}
                           target="_blank"
                           rel="noopener noreferrer"
                           className="inline-flex items-center gap-1.5 rounded-full clay-btn px-4 py-2.5 text-xs font-semibold text-[#2E2930] whitespace-nowrap"
@@ -1503,7 +1830,7 @@ export function App() {
                               Strict Offline Mode
                             </strong>
                             <span className="block text-xs text-[#7E7682] mt-0.5 leading-relaxed">
-                              Off by default. Enable to keep all requests 100% local with zero network traffic. Leave OFF for Online Verified Mode powered by your deployed Vertex AI ADK agent (<code className="font-mono text-[#4D769C]">llm-auditor-30982</code>).
+                              Off by default. Enable to keep all requests 100% local with zero network traffic. Leave OFF for Online Verified Mode powered by your Render ADK Auditor (<code className="font-mono text-[#4D769C]">https://asterslm-auditor.onrender.com</code>).
                             </span>
                           </div>
                         </label>
@@ -1551,7 +1878,7 @@ export function App() {
                         </div>
                       </div>
 
-                      {/* Vertex AI ADK LLM Auditor (llm-auditor-30982) Configuration Card */}
+                      {/* Render ADK LLM Auditor Configuration Card */}
                       <div className="rounded-[28px] clay-surface p-6 space-y-5">
                         <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[#E6DAD3] pb-4">
                           <div>
@@ -1559,10 +1886,10 @@ export function App() {
                               <span className="w-6 h-6 rounded-full clay-pill-sky grid place-items-center">
                                 <ShieldCheck className="w-3.5 h-3.5 text-[#243B52]" />
                               </span>
-                              <span>Vertex AI ADK LLM Auditor (llm-auditor-30982)</span>
+                              <span>Google ADK LLM Auditor Server (Render)</span>
                             </div>
                             <p className="mt-1.5 text-xs text-[#7E7682] leading-relaxed">
-                              When Offline Mode is OFF, Aster verifies local SLM claims, citations, and live URLs against Google Search via your deployed Reasoning Engine (<code className="font-mono text-[#4D769C]">{VERTEX_AUDITOR_CONFIG.reasoningEngineId}</code> in <code className="font-mono text-[#4D769C]">{VERTEX_AUDITOR_CONFIG.location}</code>).
+                              When Offline Mode is OFF, Aster sends local Ollama drafts to your ADK <code className="font-mono text-[#4D769C]">/run</code> API server for <code className="font-mono text-[#4D769C]">critic_agent</code> &amp; <code className="font-mono text-[#4D769C]">reviser_agent</code> verification with a 90-second wake-up timeout.
                             </p>
                           </div>
                           <button
@@ -1572,143 +1899,40 @@ export function App() {
                             className="inline-flex items-center gap-1.5 rounded-full clay-btn px-4 py-2 text-xs font-semibold text-[#2E2930] disabled:opacity-50"
                           >
                             <RefreshCw className={`w-3.5 h-3.5 text-[#5D89B3] ${probingBridge ? 'animate-spin' : ''}`} />
-                            <span>{probingBridge ? 'Checking...' : 'Test Bridge'}</span>
+                            <span>{probingBridge ? 'Checking...' : 'Test Server'}</span>
                           </button>
                         </div>
 
-                        <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-                          <div>
-                            <label className="block text-xs font-semibold text-[#2E2930] mb-2">
-                              Auditor Bridge URL
-                            </label>
-                            <input
-                              type="text"
-                              value={settingsForm.auditor_bridge_url || VERTEX_AUDITOR_CONFIG.defaultBridgeUrl}
-                              onChange={(e) =>
-                                setSettingsForm({
-                                  ...settingsForm,
-                                  auditor_bridge_url: e.target.value,
-                                })
+                        <div>
+                          <label className="block text-xs font-semibold text-[#2E2930] mb-2">
+                            ADK Auditor Server URL
+                          </label>
+                          <input
+                            type="text"
+                            value={settingsForm.auditor_bridge_url || AUDITOR_CONFIG.defaultBridgeUrl}
+                            onChange={(e) =>
+                              setSettingsForm({
+                                ...settingsForm,
+                                auditor_bridge_url: e.target.value,
+                              })
+                            }
+                            placeholder="https://asterslm-auditor.onrender.com"
+                            className="w-full rounded-2xl clay-inset px-4 py-2.5 font-mono text-xs text-[#2E2930] focus:outline-none"
+                          />
+                          <p className="mt-2 text-[11px] text-[#7E7682]">
+                            Server status:{' '}
+                            <span
+                              className={
+                                bridgeStatus.connected
+                                  ? 'text-[#326B9A] font-semibold'
+                                  : 'text-[#A45C46] font-medium'
                               }
-                              placeholder="https://llm-auditor-bridge-819900092087.us-east1.run.app"
-                              className="w-full rounded-2xl clay-inset px-4 py-2.5 font-mono text-xs text-[#2E2930] focus:outline-none"
-                            />
-                            <p className="mt-2 text-[11px] text-[#7E7682]">
-                              Bridge status:{' '}
-                              <span
-                                className={
-                                  bridgeStatus.connected
-                                    ? 'text-[#326B9A] font-semibold'
-                                    : 'text-[#A45C46] font-medium'
-                                }
-                              >
-                                {bridgeStatus.connected
-                                  ? bridgeStatus.authReady
-                                    ? 'Connected & Authenticated'
-                                    : 'Connected (check gcloud auth)'
-                                  : 'Not reachable yet (click Test Bridge or use token fallback)'}
-                              </span>
-                            </p>
-                          </div>
-
-                          <div>
-                            <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
-                              <div className="flex items-center gap-2">
-                                <label className="block text-xs font-semibold text-[#2E2930]">
-                                  Temporary GCP OAuth Access Token
-                                </label>
-                                {gcpAccessToken && (
-                                  <span className="rounded-full bg-[#DCE8F2] px-2 py-0.5 font-mono text-[10px] font-medium text-[#2B5274]">
-                                    ...{gcpAccessToken.slice(-6)} ({gcpAccessToken.length} chars)
-                                  </span>
-                                )}
-                              </div>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  navigator.clipboard.writeText('gcloud auth print-access-token');
-                                  setCopiedGcloudCmd(true);
-                                  setTimeout(() => setCopiedGcloudCmd(false), 1800);
-                                }}
-                                className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#4D769C] hover:underline"
-                              >
-                                {copiedGcloudCmd ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-                                <span>{copiedGcloudCmd ? 'Copied command' : 'Copy gcloud cmd'}</span>
-                              </button>
-                            </div>
-                            <div className="flex flex-wrap items-center gap-2">
-                              <input
-                                type={showGcpToken ? 'text' : 'password'}
-                                value={gcpAccessToken}
-                                onChange={(e) => handleChangeGcpAccessToken(e.target.value)}
-                                placeholder="Paste output of: gcloud auth print-access-token"
-                                autoComplete="off"
-                                spellCheck={false}
-                                className="flex-1 min-w-[200px] rounded-2xl clay-inset px-4 py-2.5 font-mono text-xs text-[#2E2930] focus:outline-none"
-                              />
-                              <button
-                                type="button"
-                                onClick={() => setShowGcpToken((prev) => !prev)}
-                                title={showGcpToken ? 'Hide token' : 'Show token'}
-                                className="rounded-xl clay-btn p-2.5 text-[#6A626F]"
-                              >
-                                {showGcpToken ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={handleVerifyGcpToken}
-                                disabled={!gcpAccessToken || tokenVerifyState.status === 'verifying'}
-                                className="inline-flex items-center gap-1.5 rounded-full clay-pill-sky px-3.5 py-2 text-[11px] font-semibold disabled:opacity-50"
-                              >
-                                <RefreshCw
-                                  className={`w-3 h-3 ${
-                                    tokenVerifyState.status === 'verifying' ? 'animate-spin' : ''
-                                  }`}
-                                />
-                                <span>
-                                  {tokenVerifyState.status === 'verifying' ? 'Verifying...' : 'Verify Token'}
-                                </span>
-                              </button>
-                              {gcpAccessToken && (
-                                <button
-                                  type="button"
-                                  onClick={() => handleChangeGcpAccessToken('')}
-                                  className="rounded-full clay-btn px-3 py-2 text-[11px] font-semibold text-[#8E4735]"
-                                >
-                                  Clear
-                                </button>
-                              )}
-                            </div>
-                            {tokenVerifyState.status !== 'idle' && (
-                              <div
-                                className={`mt-2.5 rounded-2xl px-3.5 py-2.5 text-[11px] leading-relaxed ${
-                                  tokenVerifyState.status === 'valid'
-                                    ? 'bg-[#E4EFF8] text-[#264E70]'
-                                    : tokenVerifyState.status === 'error'
-                                    ? 'bg-[#FAF0E8] border border-[#E5B5A1] text-[#8E4735]'
-                                    : 'bg-[#F4ECE6] text-[#7E7682]'
-                                }`}
-                              >
-                                <div className="flex items-center gap-1.5 font-medium">
-                                  {tokenVerifyState.status === 'valid' && (
-                                    <ShieldCheck className="w-3.5 h-3.5 shrink-0 text-[#4D769C]" />
-                                  )}
-                                  {tokenVerifyState.status === 'error' && (
-                                    <ShieldAlert className="w-3.5 h-3.5 shrink-0 text-[#B86A50]" />
-                                  )}
-                                  <span>{tokenVerifyState.message}</span>
-                                  {tokenVerifyState.sessionId && (
-                                    <span className="font-mono text-[10px] opacity-80">
-                                      (Session: {tokenVerifyState.sessionId})
-                                    </span>
-                                  )}
-                                </div>
-                              </div>
-                            )}
-                            <p className="mt-2 text-[11px] text-[#7E7682] leading-relaxed">
-                              Optional fallback held in tab memory only. Spaces/line wraps are stripped automatically and sent directly to <code className="font-mono text-[#4D769C]">us-east1-aiplatform.googleapis.com</code> if the bridge is unreachable.
-                            </p>
-                          </div>
+                            >
+                              {bridgeStatus.connected
+                                ? 'Connected & Ready (ADK /run)'
+                                : 'Cold standby — first request wakes Render (~60s)'}
+                            </span>
+                          </p>
                         </div>
                       </div>
 
@@ -1828,7 +2052,7 @@ export function App() {
                       Share aster
                     </h3>
                     <p className="text-[11px] text-[#7E7682]">
-                      Live web workspace with Vertex AI LLM Auditor
+                      Live web workspace with Google ADK LLM Auditor
                     </p>
                   </div>
                 </div>
@@ -1843,7 +2067,7 @@ export function App() {
               </div>
 
               <div className="rounded-2xl clay-inset px-4 py-3 font-mono text-xs text-[#2E2930] break-all">
-                {PUBLIC_SHARE_URL}
+                {shareableUrl}
               </div>
 
               <div className="flex items-center gap-2.5">
@@ -1865,7 +2089,7 @@ export function App() {
                   )}
                 </button>
                 <a
-                  href={PUBLIC_SHARE_URL}
+                  href={shareableUrl}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="inline-flex items-center justify-center gap-1.5 rounded-full clay-btn px-4 py-2.5 text-xs font-semibold text-[#2E2930]"

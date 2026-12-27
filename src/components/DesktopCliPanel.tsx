@@ -1,25 +1,20 @@
 import React, { useState } from 'react';
-import { Terminal, Monitor, Copy, Check, Play, Download, PanelRight, Pin, Clipboard, Sparkles, X, Share2, HelpCircle, ExternalLink, ShieldCheck, RefreshCw, Eye, EyeOff } from 'lucide-react';
+import { Terminal, Monitor, Copy, Check, Play, Download, PanelRight, Pin, Clipboard, Sparkles, X, Share2, HelpCircle, ExternalLink, ShieldCheck, RefreshCw } from 'lucide-react';
 import { evaluateExactCalculation, evaluateScientificOperation, synthesizeOfflineResponse } from '../services/asterEngine';
 import { downloadAsterV3Zip, getUpgradedFiles } from '../services/upgradedCodebase';
-import { BridgeHealthStatus, VERTEX_AUDITOR_CONFIG } from '../services/auditorService';
+import { AUDITOR_CONFIG, BridgeHealthStatus } from '../services/auditorService';
 
 interface DesktopCliPanelProps {
-  gcpAccessToken?: string;
-  onChangeGcpAccessToken?: (token: string) => void;
   bridgeStatus?: BridgeHealthStatus;
   probingBridge?: boolean;
   onProbeBridge?: () => void;
 }
 
 export const DesktopCliPanel: React.FC<DesktopCliPanelProps> = ({
-  gcpAccessToken = '',
-  onChangeGcpAccessToken,
   bridgeStatus,
   probingBridge = false,
   onProbeBridge,
 }) => {
-  const [showGcpToken, setShowGcpToken] = useState(false);
   const [terminalInput, setTerminalInput] = useState('solve(x^2 - 2, x)');
   const [terminalLogs, setTerminalLogs] = useState<
     { cmd: string; output: string; timing: string }[]
@@ -282,14 +277,14 @@ function aster-copilot {
         </div>
       </div>
 
-      {/* VERTEX AI LLM AUDITOR BRIDGE & PREVIEW TOKEN SETUP */}
+      {/* GOOGLE ADK LLM AUDITOR SERVER (RENDER) */}
       <div className="rounded-xl border border-[#2c4336] bg-[#131d19] p-5 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3 border-b border-[#24322d] pb-4">
           <div className="space-y-1">
             <div className="flex flex-wrap items-center gap-2">
               <ShieldCheck className="w-4 h-4 text-[#86e2b1]" />
               <span className="text-xs font-semibold text-[#86e2b1] font-mono tracking-wide">
-                VERTEX AI LLM AUDITOR BRIDGE ({VERTEX_AUDITOR_CONFIG.agentName})
+                GOOGLE ADK LLM AUDITOR ({AUDITOR_CONFIG.agentName})
               </span>
               <span
                 className={`rounded px-2 py-0.5 text-[10px] font-mono border ${
@@ -298,15 +293,11 @@ function aster-copilot {
                     : 'bg-[#1f1c14] text-[#e6c48d] border-[#494231]'
                 }`}
               >
-                {bridgeStatus?.connected
-                  ? bridgeStatus.authReady
-                    ? '127.0.0.1:8787 CONNECTED'
-                    : 'BRIDGE ON · CHECK GCLOUD AUTH'
-                  : '127.0.0.1:8787 NOT DETECTED'}
+                {bridgeStatus?.connected ? 'RENDER ADK READY' : 'RENDER ADK COLD STANDBY'}
               </span>
             </div>
             <p className="text-xs text-[#a2b0a8] max-w-2xl leading-relaxed">
-              When <strong className="text-[#ecf1ec]">Offline Mode</strong> is switched OFF, Aster verifies local Ollama drafts—including factual claims, citations, and live HTTP link checks—via your deployed Vertex AI ADK agent (<code className="text-[#b3dec6]">{VERTEX_AUDITOR_CONFIG.reasoningEngineId}</code> in <code className="text-[#ecf1ec]">{VERTEX_AUDITOR_CONFIG.location}</code>).
+              When <strong className="text-[#ecf1ec]">Offline Mode</strong> is switched OFF, Aster verifies local Ollama drafts via your free Render ADK server (<code className="text-[#b3dec6]">{AUDITOR_CONFIG.defaultBridgeUrl}/run</code>).
             </p>
           </div>
           {onProbeBridge && (
@@ -317,116 +308,9 @@ function aster-copilot {
               className="inline-flex items-center gap-1.5 rounded-lg border border-[#38473f] bg-[#101716] px-3 py-2 text-xs font-medium text-[#ecf1ec] hover:border-[#b3dec6] disabled:opacity-50 whitespace-nowrap shrink-0"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${probingBridge ? 'animate-spin' : ''}`} />
-              <span>{probingBridge ? 'Checking Bridge...' : 'Test Local Bridge'}</span>
+              <span>{probingBridge ? 'Checking Server...' : 'Test ADK Server'}</span>
             </button>
           )}
-        </div>
-
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
-          {/* Local Windows Bridge + CLI/Tkinter */}
-          <div className="rounded-lg border border-[#24322d] bg-[#101716] p-4 flex flex-col justify-between space-y-3">
-            <div className="space-y-2">
-              <p className="font-semibold text-[#ecf1ec]">
-                1. Local Python Bridge (<code className="text-[#b3dec6]">http://127.0.0.1:8787/audit</code>)
-              </p>
-              <p className="text-[#a2b0a8] leading-relaxed">
-                Runs alongside <code className="text-[#ecf1ec]">E:\AsterRuntime\ollama.exe</code>, authenticates automatically via <code className="text-[#b3dec6]">google.auth.default()</code> or <code className="text-[#b3dec6]">gcloud</code>, and pre-checks all URLs (5s timeout) before calling Vertex AI. Also integrated into CLI (<code className="text-[#ecf1ec]">--audit</code> / <code className="text-[#ecf1ec]">/audit on</code>) and Tkinter desktop apps.
-              </p>
-              <pre className="rounded border border-[#2a3733] bg-[#0b100f] p-2.5 text-[11px] font-mono text-[#b3dec6] overflow-x-auto whitespace-pre-wrap">
-{`# Start the local Auditor Bridge:
-.\\Auditor_Bridge.cmd
-# Or run via Python:
-.\\.venv\\Scripts\\python.exe aster_auditor_bridge.py`}
-              </pre>
-            </div>
-            <div className="flex flex-wrap items-center gap-2 pt-1">
-              <button
-                type="button"
-                onClick={() => downloadSingleFile('aster_auditor_bridge.py')}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[#1c2825] border border-[#38473f] px-3 py-1.5 text-xs font-medium text-[#ecf1ec] hover:border-[#b3dec6] transition-colors whitespace-nowrap"
-              >
-                <Download className="w-3.5 h-3.5 text-[#b3dec6]" />
-                <span>aster_auditor_bridge.py</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => downloadSingleFile('Auditor_Bridge.cmd')}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[#161f1d] border border-[#2a3733] px-3 py-1.5 text-xs text-[#a2b0a8] hover:text-[#ecf1ec] whitespace-nowrap"
-              >
-                <Download className="w-3.5 h-3.5" />
-                <span>Auditor_Bridge.cmd</span>
-              </button>
-            </div>
-          </div>
-
-          {/* AI Studio Preview Fallback Token */}
-          <div className="rounded-lg border border-[#24322d] bg-[#101716] p-4 flex flex-col justify-between space-y-3">
-            <div className="space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <p className="font-semibold text-[#ecf1ec]">
-                  2. AI Studio Preview Fallback Token
-                </p>
-                <button
-                  type="button"
-                  onClick={() => copySnippet('gcloud-token-cmd', 'gcloud auth print-access-token')}
-                  className="inline-flex items-center gap-1 text-[11px] text-[#b3dec6] hover:underline whitespace-nowrap"
-                >
-                  {copiedId === 'gcloud-token-cmd' ? (
-                    <>
-                      <Check className="w-3 h-3" />
-                      <span>Copied command</span>
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="w-3 h-3" />
-                      <span>Copy gcloud cmd</span>
-                    </>
-                  )}
-                </button>
-              </div>
-              <p className="text-[#a2b0a8] leading-relaxed">
-                Inside the AI Studio cloud preview iframe, <code className="text-[#ecf1ec]">127.0.0.1:8787</code> cannot be reached. Paste a temporary OAuth token from <code className="text-[#b3dec6]">gcloud auth print-access-token</code> to call Vertex AI directly.
-              </p>
-              {onChangeGcpAccessToken && (
-                <div className="flex items-center gap-1.5 pt-1">
-                  <input
-                    type={showGcpToken ? 'text' : 'password'}
-                    value={gcpAccessToken}
-                    onChange={(e) => onChangeGcpAccessToken(e.target.value)}
-                    placeholder="Paste temporary GCP OAuth access token..."
-                    autoComplete="off"
-                    spellCheck={false}
-                    className="flex-1 rounded-lg border border-[#38473f] bg-[#0b100f] px-3 py-2 font-mono text-xs text-[#ecf1ec] focus:outline-none focus:border-[#b3dec6]"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowGcpToken((prev) => !prev)}
-                    title={showGcpToken ? 'Hide token' : 'Show token'}
-                    className="rounded-lg border border-[#38473f] bg-[#161f1d] p-2 text-[#a2b0a8] hover:text-[#ecf1ec]"
-                  >
-                    {showGcpToken ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                  </button>
-                  {gcpAccessToken && (
-                    <span className="rounded border border-[#2c4336] bg-[#13201a] px-2 py-1 font-mono text-[10px] text-[#86e2b1]">
-                      ...{gcpAccessToken.slice(-6)}
-                    </span>
-                  )}
-                  {gcpAccessToken && (
-                    <button
-                      type="button"
-                      onClick={() => onChangeGcpAccessToken('')}
-                      className="rounded-lg border border-[#38473f] bg-[#161f1d] px-2.5 py-2 text-[11px] text-[#f2b6aa] hover:bg-[#2b211e]"
-                    >
-                      Clear
-                    </button>
-                  )}
-                </div>
-              )}
-            </div>
-            <p className="text-[11px] text-[#7e9186]">
-              Stored in browser memory only for this tab session (never saved to localStorage) and synced automatically with Settings (verify token in Settings).
-            </p>
-          </div>
         </div>
       </div>
 

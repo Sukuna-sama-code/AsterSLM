@@ -298,20 +298,39 @@ export function convertLatexToUnicodeMath(input: string): string {
  * Clean any Aster or LLM Auditor output strictly to natural English prose +
  * legitimate mathematical/scientific symbols and clean URLs.
  */
-export function cleanAsterText(raw: string): string {
+export function cleanAsterText(
+  raw: string,
+  options?: { preserveMarkdownLinks?: boolean }
+): string {
   if (!raw || typeof raw !== 'string') return '';
 
   let text = raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
   text = stripThinkBlocks(text);
   text = stripMojibakeAndControls(text);
 
-  // Convert markdown links [label](https://...) -> label (https://...) before shielding URLs
-  text = text.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/gi, (_m, label: string, url: string) => {
-    const cleanLabel = label.trim();
-    const cleanUrl = url.trim();
-    if (!cleanLabel || cleanLabel === cleanUrl) return cleanUrl;
-    return `${cleanLabel} (${cleanUrl})`;
-  });
+  const mdLinkPlaceholders: string[] = [];
+  if (options?.preserveMarkdownLinks) {
+    // Shield valid Markdown links [label](https://...) so MathMessageRenderer renders them clickable
+    text = text.replace(
+      /\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/gi,
+      (_m, label: string, url: string) => {
+        const cleanLabel = label.replace(/[*_`]+/g, '').trim();
+        const cleanUrl = url.trim();
+        const idx = mdLinkPlaceholders.length;
+        const formatted = cleanLabel ? `[${cleanLabel}](${cleanUrl})` : cleanUrl;
+        mdLinkPlaceholders.push(formatted);
+        return `ASTERMDLINKTOKEN${idx}ENDTOKEN`;
+      }
+    );
+  } else {
+    // Convert markdown links [label](https://...) -> label (https://...) before shielding URLs
+    text = text.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/gi, (_m, label: string, url: string) => {
+      const cleanLabel = label.trim();
+      const cleanUrl = url.trim();
+      if (!cleanLabel || cleanLabel === cleanUrl) return cleanUrl;
+      return `${cleanLabel} (${cleanUrl})`;
+    });
+  }
 
   // Shield valid URLs so underscores, hyphens, or query params are untouched
   const urlPlaceholders: string[] = [];
@@ -358,10 +377,14 @@ export function cleanAsterText(raw: string): string {
   // Remove stray leftover double-asterisks or double-underscores
   text = text.replace(/\*\*/g, '').replace(/__/g, '');
 
-  // Restore shielded URLs
+  // Restore shielded URLs and Markdown links
   text = text.replace(/ASTERURLTOKEN(\d+)ENDTOKEN/g, (_m, idxStr: string) => {
     const idx = Number(idxStr);
     return urlPlaceholders[idx] ?? '';
+  });
+  text = text.replace(/ASTERMDLINKTOKEN(\d+)ENDTOKEN/g, (_m, idxStr: string) => {
+    const idx = Number(idxStr);
+    return mdLinkPlaceholders[idx] ?? '';
   });
 
   // Collapse excessive blank lines and trailing spaces on each line
@@ -377,8 +400,8 @@ export function cleanAsterText(raw: string): string {
 
 /**
  * Clean and format Critic Agent Verification Reports so sections, verdicts,
- * summaries, and references read cleanly without raw Markdown clutter.
+ * summaries, and clickable Markdown reference links read cleanly.
  */
 export function cleanAuditReportText(raw: string): string {
-  return cleanAsterText(raw);
+  return cleanAsterText(raw, { preserveMarkdownLinks: true });
 }

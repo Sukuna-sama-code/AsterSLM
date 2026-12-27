@@ -44,14 +44,35 @@ export interface AuditClaim {
   justification?: string;
 }
 
+export interface AuditAgreementCount {
+  accurate: number;
+  total: number;
+}
+
 export interface AuditMetadata {
-  status: 'verified' | 'unverified';
+  status:
+    | 'verified'
+    | 'verified-corrected'
+    | 'unverified-no-sources'
+    | 'unverified-check-report'
+    | 'grounded-verdict-missing'
+    | 'incomplete'
+    | 'unverified';
   agentName: string;
-  transport?: 'local-bridge' | 'direct-vertex' | 'preview-proxy' | 'cloud-run' | 'none';
+  transport?: 'render-adk' | 'local-bridge' | 'none';
   sessionId?: string;
+  diffSessionId?: string;
   originalDraft?: string;
   auditReport?: string;
   critic_report?: string;
+  trackBCriticReport?: string;
+  overallVerdict?: string;
+  draftOverallVerdict?: string;
+  agreementCount?: AuditAgreementCount;
+  diffPending?: boolean;
+  diffPerformed?: boolean;
+  diffError?: string;
+  auditedQuestion?: string;
   summary?: string;
   claims?: Array<string | AuditClaim>;
   linkChecks?: LinkCheckResult[];
@@ -74,6 +95,8 @@ export interface ChatMessage {
   sources?: SourceItem[];
   plot?: PlotData;
   audit?: AuditMetadata;
+  streamStatus?: string;
+  isStreaming?: boolean;
   timestamp: string;
   tokensPerSec?: number;
   elapsedMs?: number;

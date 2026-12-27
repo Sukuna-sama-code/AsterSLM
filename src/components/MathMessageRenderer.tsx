@@ -98,51 +98,71 @@ function splitLatexSegments(input: string): MathSegment[] {
 
 /**
  * Render plain prose while:
- * 1. Preserving http(s):// URLs as clean clickable links (never mutating underscores in URLs)
+ * 1. Rendering Markdown links `[label](https://...)` and bare `http(s)://` URLs as clickable links
+ *    with `target="_blank" rel="noopener noreferrer"` (never mutating underscores in URLs)
  * 2. Converting plain-text caret exponents (e^(iπ), e^(iθ), x^2, 10^-9, (a+b)^(n+1)) into <sup>
  * 3. Converting plain-text scientific subscripts (H_2O, CO_2, x_0, a_(n-1), k_B) into <sub>
  *    without altering snake_case identifiers like offline_mode or aster_v3_manual.txt
  */
 function renderPlainWithMathScripts(text: string, keyPrefix: string): React.ReactNode[] {
-  const urlRegex = /https?:\/\/[^\s<>'"`\]\)]+/gi;
+  const linkOrUrlRegex = /\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s<>'"`\]\)]+)/gi;
   const parts: React.ReactNode[] = [];
   let lastIndex = 0;
   let match: RegExpExecArray | null;
   let chunkIdx = 0;
 
-  while ((match = urlRegex.exec(text)) !== null) {
+  while ((match = linkOrUrlRegex.exec(text)) !== null) {
     if (match.index > lastIndex) {
       parts.push(
         ...renderScriptsInChunk(text.slice(lastIndex, match.index), `${keyPrefix}-c${chunkIdx++}`)
       );
     }
 
-    let rawUrl = match[0];
-    let trailing = '';
-    while (/[.,;:!?)]$/.test(rawUrl)) {
-      if (rawUrl.endsWith(')') && (rawUrl.match(/\(/g)?.length ?? 0) >= (rawUrl.match(/\)/g)?.length ?? 0)) {
-        break;
+    if (match[1] !== undefined && match[2] !== undefined) {
+      const label = match[1].trim();
+      const href = match[2].trim();
+      parts.push(
+        <a
+          key={`${keyPrefix}-md${chunkIdx++}`}
+          href={href}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="text-[#4E769C] underline decoration-[#ADC1D3] underline-offset-2 hover:text-[#2E2930] hover:decoration-[#7FA3C4] transition-colors break-words"
+        >
+          {label || href}
+        </a>
+      );
+    } else if (match[3] !== undefined) {
+      let rawUrl = match[3];
+      let trailing = '';
+      while (/[.,;:!?)]$/.test(rawUrl)) {
+        if (
+          rawUrl.endsWith(')') &&
+          (rawUrl.match(/\(/g)?.length ?? 0) >= (rawUrl.match(/\)/g)?.length ?? 0)
+        ) {
+          break;
+        }
+        trailing = rawUrl.slice(-1) + trailing;
+        rawUrl = rawUrl.slice(0, -1);
       }
-      trailing = rawUrl.slice(-1) + trailing;
-      rawUrl = rawUrl.slice(0, -1);
+
+      parts.push(
+        <a
+          key={`${keyPrefix}-u${chunkIdx++}`}
+          href={rawUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="text-[#4E769C] underline decoration-[#ADC1D3] underline-offset-2 hover:text-[#2E2930] hover:decoration-[#7FA3C4] transition-colors break-all"
+        >
+          {rawUrl}
+        </a>
+      );
+      if (trailing) {
+        parts.push(trailing);
+      }
     }
 
-    parts.push(
-      <a
-        key={`${keyPrefix}-u${chunkIdx++}`}
-        href={rawUrl}
-        target="_blank"
-        rel="noopener noreferrer"
-        className="text-[#4E769C] underline decoration-[#ADC1D3] underline-offset-2 hover:text-[#2E2930] hover:decoration-[#7FA3C4] transition-colors break-all"
-      >
-        {rawUrl}
-      </a>
-    );
-    if (trailing) {
-      parts.push(trailing);
-    }
-
-    lastIndex = urlRegex.lastIndex;
+    lastIndex = linkOrUrlRegex.lastIndex;
   }
 
   if (lastIndex < text.length) {

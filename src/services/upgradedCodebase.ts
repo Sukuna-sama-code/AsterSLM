@@ -53,7 +53,7 @@ export function getUpgradedFiles(cfg?: OptimizerConfig): UpgradedFileSpec[] {
       targetPath: 'C:\\Users\\HP\\Documents\\Qoder\\2026-10-27\\102291e5\\aster_auditor_bridge.py',
       category: 'desktop-cli',
       status: 'new',
-      summary: 'Local Vertex AI ADK LLM Auditor Bridge (http://127.0.0.1:8787/audit with CORS). Authenticates via google.auth.default() or gcloud, pre-checks all URLs (5s timeout + HTML <title>), and streams critic_agent + reviser_agent events from llm-auditor-30982.',
+      summary: 'Local Google ADK LLM Auditor Bridge (http://127.0.0.1:8787/audit with CORS). Authenticates via google.auth.default() or gcloud, pre-checks all URLs (5s timeout + HTML <title>), and streams critic_agent + reviser_agent events from llm-auditor.',
       changes: [
         'Serves http://127.0.0.1:8787/audit and /health alongside Ollama (E:\\AsterRuntime\\ollama.exe) with CORS for local/preview web UIs',
         'Authenticates automatically on Windows via google.auth.default() with gcloud auth print-access-token fallback',
@@ -67,13 +67,13 @@ export function getUpgradedFiles(cfg?: OptimizerConfig): UpgradedFileSpec[] {
       targetPath: 'C:\\Users\\HP\\Documents\\Qoder\\2026-10-27\\102291e5\\Auditor_Bridge.cmd',
       category: 'launcher',
       status: 'new',
-      summary: 'One-click Windows launcher for the Local Vertex AI LLM Auditor Bridge (127.0.0.1:8787).',
+      summary: 'One-click Windows launcher for the Local Google ADK LLM Auditor Bridge (127.0.0.1:8787).',
       changes: [
         'Starts aster_auditor_bridge.py on http://127.0.0.1:8787/audit alongside your local Ollama server',
       ],
       content: `@echo off
 setlocal
-title Aster v3.0 · Local Vertex AI LLM Auditor Bridge (llm-auditor-30982)
+title Aster v3.0 · Local Google ADK LLM Auditor Bridge (llm-auditor)
 set ASTER_AUDITOR_PORT=8787
 "%~dp0.venv\\Scripts\\python.exe" "%~dp0aster_auditor_bridge.py"
 if errorlevel 1 pause
@@ -84,10 +84,10 @@ if errorlevel 1 pause
       targetPath: 'C:\\Users\\HP\\Documents\\Qoder\\2026-10-27\\102291e5\\aster_cli.py',
       category: 'desktop-cli',
       status: 'upgraded',
-      summary: 'Browser-free Terminal REPL & Pipe CLI (0 MB browser RAM) with optional Online Verified Mode via Vertex AI llm-auditor-30982 (--audit / /audit on / /report).',
+      summary: 'Browser-free Terminal REPL & Pipe CLI (0 MB browser RAM) with optional Online Verified Mode via Google ADK llm-auditor (--audit / /audit on / /report).',
       changes: [
         'Interactive terminal REPL with streaming tokens, exact SymPy /calc routing, and local SQLite conversation persistence',
-        'Integrated Vertex AI llm-auditor-30982 verification via --audit flag, /audit on|off toggle, and /report claim & link audit viewer',
+        'Integrated Google ADK llm-auditor verification via --audit flag, /audit on|off toggle, and /report claim & link audit viewer',
         'Graceful fallback preserving the local SLM draft with [Unverified (Auditor unreachable)] when offline or unauthenticated',
         'Standard input pipe support: type notes.txt | python aster_cli.py --audit "Summarize key points"',
       ],
@@ -148,7 +148,7 @@ def print_banner(audit_enabled: bool):
     status = model_status()
     online_str = "ONLINE" if status["online"] else "OFFLINE (Start E:\\\\AsterRuntime\\\\ollama.exe for SLM chat)"
     models = ", ".join(m["name"] for m in status.get("models", [])) or "none installed"
-    mode_str = "ONLINE VERIFIED (llm-auditor-30982)" if audit_enabled else "STRICT OFFLINE (100% local, 0 network)"
+    mode_str = "ONLINE VERIFIED (llm-auditor)" if audit_enabled else "STRICT OFFLINE (100% local, 0 network)"
     print("=" * 72)
     print("  ASTER v3.0 · LOCAL TERMINAL WORKSPACE (NO BROWSER REQUIRED)")
     print(f"  Runtime: {online_str} | Models: {models}")
@@ -160,7 +160,7 @@ def print_banner(audit_enabled: bool):
 
 def print_audit_report(audit_res: dict):
     print("\\n" + "-" * 72)
-    print(f"  CLAIM & LINK AUDIT REPORT ({audit_res.get('agentName', 'llm-auditor-30982')})")
+    print(f"  CLAIM & LINK AUDIT REPORT ({audit_res.get('agentName', 'llm-auditor')})")
     print("-" * 72)
     links = audit_res.get("linkChecks") or []
     if links:
@@ -229,7 +229,7 @@ def run_single_shot(prompt: str, model: str, doc_ids: list[str], audit_enabled: 
             print(answer_text)
             print("\\n[Unverified (Auditor unreachable): aster_auditor_bridge.py not found]", file=sys.stderr)
         else:
-            print("[Auditing claims & links via llm-auditor-30982...]", file=sys.stderr, flush=True)
+            print("[Auditing claims & links via llm-auditor...]", file=sys.stderr, flush=True)
             try:
                 audit_res = audit_draft(prompt, answer_text, conversation_id="cli-single")
                 print("[Verified by LLM Auditor]")
@@ -279,7 +279,7 @@ def run_repl(initial_model: str, audit_enabled: bool = False):
             continue
         if raw.lower() in ("/audit on", "/online"):
             audit_enabled = True
-            print("Online Verified Mode ENABLED (llm-auditor-30982 will verify claims & links).")
+            print("Online Verified Mode ENABLED (llm-auditor will verify claims & links).")
             continue
         if raw.lower() in ("/audit off", "/offline"):
             audit_enabled = False
@@ -340,7 +340,7 @@ def run_repl(initial_model: str, audit_enabled: bool = False):
                 if audit_draft is None:
                     print(f"Aster [Unverified (Auditor unreachable)]: {final_answer}")
                 else:
-                    print("[Auditing claims & links via llm-auditor-30982...]", flush=True)
+                    print("[Auditing claims & links via llm-auditor...]", flush=True)
                     try:
                         audit_res = audit_draft(
                             raw,
@@ -372,7 +372,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--audit",
         action="store_true",
-        help="Verify local SLM answers against live search using Vertex AI llm-auditor-30982",
+        help="Verify local SLM answers against live search using Google ADK llm-auditor",
     )
     args = parser.parse_args()
     if args.prompt:
@@ -386,10 +386,10 @@ if __name__ == "__main__":
       targetPath: 'C:\\Users\\HP\\Documents\\Qoder\\2026-10-27\\102291e5\\aster_desktop.py',
       category: 'desktop-cli',
       status: 'upgraded',
-      summary: 'Native Desktop GUI Window Launcher with pure Python Tkinter UI, 100% Offline default, and one-click Online Audit (llm-auditor-30982) + Audit Report viewer.',
+      summary: 'Native Desktop GUI Window Launcher with pure Python Tkinter UI, 100% Offline default, and one-click Online Audit (llm-auditor) + Audit Report viewer.',
       changes: [
         'Pure Python Tkinter dark-mode desktop client (--native-tk) with zero browser engines',
-        'Added Online Audit (llm-auditor-30982) toggle checkbox (OFF by default = 100% offline)',
+        'Added Online Audit (llm-auditor) toggle checkbox (OFF by default = 100% offline)',
         'Displays live auditing status, [Verified by LLM Auditor] badge, and a View Audit Report popup window',
         'Graceful fallback preserving local draft with [Unverified (Auditor unreachable)] if offline/unauthenticated',
       ],
@@ -399,7 +399,7 @@ if __name__ == "__main__":
 Modes:
   1. python aster_desktop.py --native-tk
      Launches a pure Python Tkinter dark-mode desktop GUI (0% browser engine)
-     with optional Online Verified Mode via Vertex AI llm-auditor-30982.
+     with optional Online Verified Mode via Google ADK llm-auditor.
 """
 
 import argparse
@@ -464,7 +464,7 @@ def run_native_tkinter_gui():
     def open_audit_report():
         data = last_audit_state.get("report")
         win = tk.Toplevel(root)
-        win.title("Claim & Link Audit Report — llm-auditor-30982")
+        win.title("Claim & Link Audit Report — llm-auditor")
         win.geometry("760x560")
         win.configure(bg="#101716")
         box = scrolledtext.ScrolledText(
@@ -475,7 +475,7 @@ def run_native_tkinter_gui():
         if not data:
             box.insert(tk.END, "No audit report available yet. Enable 'Online Audit (llm-auditor)' and ask a question.")
         else:
-            box.insert(tk.END, f"Agent: {data.get('agentName', 'llm-auditor-30982')}\\n")
+            box.insert(tk.END, f"Agent: {data.get('agentName', 'llm-auditor')}\\n")
             box.insert(tk.END, f"Session: {data.get('sessionId', 'n/a')}\\n\\n")
             links = data.get("linkChecks") or []
             if links:
@@ -598,7 +598,7 @@ def run_native_tkinter_gui():
                     )
 
                 if use_audit and res.get("tool") not in ("calculator", "scientific"):
-                    root.after(0, lambda: status_var.set("Auditing claims & links via llm-auditor-30982..."))
+                    root.after(0, lambda: status_var.set("Auditing claims & links via llm-auditor..."))
                     if audit_draft is None:
                         root.after(0, lambda a=final_answer: append_text(a + "\\n[Unverified (Auditor unreachable): aster_auditor_bridge.py not found]\\n", "warn"))
                     else:
@@ -922,7 +922,7 @@ if errorlevel 1 pause
       targetPath: 'C:\\Users\\HP\\Documents\\Qoder\\2026-10-27\\102291e5\\aster_copilot.py',
       category: 'desktop-cli',
       status: 'upgraded',
-      summary: 'Copilot-Style Right-Docked Desktop Companion. Docks to the right edge of your screen, stays on top, auto-captures clipboard, operates 100% offline by default, and includes Online Audit (llm-auditor-30982).',
+      summary: 'Copilot-Style Right-Docked Desktop Companion. Docks to the right edge of your screen, stays on top, auto-captures clipboard, operates 100% offline by default, and includes Online Audit (llm-auditor).',
       changes: [
         'Docks to the right side of your Windows screen (440px wide, 100% height) exactly like Microsoft Copilot',
         'Includes "Ask Clipboard" button to instantly analyze copied code, math expressions, or document text from any open app',
@@ -933,7 +933,7 @@ if errorlevel 1 pause
 
 Docks to the right edge of your laptop screen (440px wide, full height)
 like Microsoft Copilot, with "Ask Clipboard", exact SymPy math, local SLM streaming,
-and optional Online Verified Mode via Vertex AI llm-auditor-30982.
+and optional Online Verified Mode via Google ADK llm-auditor.
 """
 
 import subprocess
@@ -1048,7 +1048,7 @@ def run_copilot_docked():
     def open_audit_report():
         data = last_audit_state.get("report")
         win = tk.Toplevel(root)
-        win.title("Audit Report — llm-auditor-30982")
+        win.title("Audit Report — llm-auditor")
         win.geometry("620x480")
         win.configure(bg="#101716")
         win.attributes("-topmost", topmost_var.get())
@@ -1106,7 +1106,7 @@ def run_copilot_docked():
     transcript.tag_config("warn", foreground="#e6c48d", font=("Consolas", 8))
     transcript.tag_config("meta", foreground="#7e9186", font=("Consolas", 8))
 
-    transcript.insert(tk.END, "Aster Copilot Ready (Docked Sidebar · Offline by default).\\nToggle 'Online Audit' to verify claims & links via Vertex AI llm-auditor-30982.\\n\\n", "meta")
+    transcript.insert(tk.END, "Aster Copilot Ready (Docked Sidebar · Offline by default).\\nToggle 'Online Audit' to verify claims & links via Google ADK llm-auditor.\\n\\n", "meta")
     transcript.configure(state=tk.DISABLED)
 
     # Composer
@@ -1155,7 +1155,7 @@ def run_copilot_docked():
                     )
 
                 if use_audit and res.get("tool") not in ("calculator", "scientific"):
-                    root.after(0, lambda: append_text("[Auditing via llm-auditor-30982...]\\n", "meta"))
+                    root.after(0, lambda: append_text("[Auditing via llm-auditor...]\\n", "meta"))
                     if audit_draft is None:
                         root.after(0, lambda a=final_answer: append_text(a + "\\n[Unverified (Auditor unreachable)]\\n", "warn"))
                     else:

@@ -1,25 +1,22 @@
-import { AuditClaim, AuditMetadata, AuditReference, LinkCheckResult } from '../types';
-import {
-  ASTER_SYSTEM_PROMPT,
-  AUDITOR_CLEAN_STYLE_DIRECTIVE,
-  cleanAsterText,
-  cleanAuditReportText,
-} from './textCleaner';
+import { AuditAgreementCount, AuditClaim, AuditMetadata, AuditReference } from '../types';
+import { cleanAsterText, cleanAuditReportText } from './textCleaner';
 
-export const VERTEX_AUDITOR_CONFIG = {
-  agentName: 'llm-auditor-30982',
-  projectId: 'project-112821b2-38f8-428e-a2a',
-  location: 'us-east1',
-  reasoningEngineId: '7365486557471440896',
-  userId: 'aster-local-user',
-  geminiDraftEndpoint:
-    'https://us-east1-aiplatform.googleapis.com/v1/projects/project-112821b2-38f8-428e-a2a/locations/us-east1/publishers/google/models/gemini-2.5-flash:generateContent',
-  queryEndpoint:
-    'https://us-east1-aiplatform.googleapis.com/v1/projects/project-112821b2-38f8-428e-a2a/locations/us-east1/reasoningEngines/7365486557471440896:query',
-  streamQueryEndpoint:
-    'https://us-east1-aiplatform.googleapis.com/v1/projects/project-112821b2-38f8-428e-a2a/locations/us-east1/reasoningEngines/7365486557471440896:streamQuery?alt=sse',
-  defaultBridgeUrl: 'https://llm-auditor-bridge-819900092087.us-east1.run.app',
+export const AUDITOR_CONFIG = {
+  agentName: 'llm-auditor',
+  appName: 'app',
+  userId: 'aster_user',
+  defaultBridgeUrl: 'https://asterslm-auditor.onrender.com',
+  timeoutMs: 90000,
+  wakeUpStatusMessage: 'Local draft ready · Waking up ADK auditor (~60s)...',
+  localDraftStatusMessage: 'Local draft · Verifying with ADK...',
+  researchingStatusMessage: 'Researching & verifying...',
+  noDraftFallbackAnswer:
+    'None provided. Please use web_search to research and answer the question directly, include the key verified facts and exact clickable [Title](URL) links under ### References, and have reviser_agent write the final answer.',
 } as const;
+
+export function containsUrl(text: string): boolean {
+  return /https?:\/\//i.test(text || '');
+}
 
 /**
  * Safely convert any unknown API or JSON value into a renderable string so no raw
@@ -48,154 +45,174 @@ export function safeToString(value: unknown): string {
 }
 
 /**
- * Normalize an Auditor Bridge URL by trimming whitespace and stripping trailing slashes,
- * falling back to VERTEX_AUDITOR_CONFIG.defaultBridgeUrl when empty.
+ * Normalize an Auditor Server URL by trimming whitespace and stripping trailing slashes,
+ * falling back to AUDITOR_CONFIG.defaultBridgeUrl when empty.
  */
 export function normalizeBridgeUrl(rawUrl?: unknown): string {
   const cleaned = safeToString(rawUrl).trim().replace(/\/+$/, '');
-  return cleaned || VERTEX_AUDITOR_CONFIG.defaultBridgeUrl;
+  return cleaned || AUDITOR_CONFIG.defaultBridgeUrl;
 }
 
 /**
- * Startup migration helper: if a saved bridge URL is empty or points to 127.0.0.1 / localhost,
- * automatically migrate it to the hosted Cloud Run Auditor Bridge URL.
+ * Startup migration helper: if a saved auditor URL is empty, points to localhost/127.0.0.1,
+ * or points to the legacy Cloud Run bridge, automatically migrate it to Render ADK.
  */
 export function migrateBridgeUrl(rawUrl?: unknown): string {
   const cleaned = safeToString(rawUrl).trim().replace(/\/+$/, '');
-  if (!cleaned || /127\.0\.0\.1|localhost/i.test(cleaned)) {
-    return VERTEX_AUDITOR_CONFIG.defaultBridgeUrl;
+  if (
+    !cleaned ||
+    /127\.0\.0\.1|localhost/i.test(cleaned) ||
+    /us-east1\.run\.app/i.test(cleaned) ||
+    /llm-auditor-bridge/i.test(cleaned)
+  ) {
+    return AUDITOR_CONFIG.defaultBridgeUrl;
   }
   return cleaned;
 }
 
-function pickFirstNonEmptyText(...values: unknown[]): string {
-  for (const val of values) {
-    if (val === null || val === undefined) continue;
-    if (typeof val === 'string') {
-      const trimmed = val.trim();
-      if (trimmed) return trimmed;
-    } else if (typeof val === 'object' && !Array.isArray(val)) {
-      const nested = val as Record<string, unknown>;
-      const nestedText = pickFirstNonEmptyText(
-        nested?.revised_answer,
-        nested?.revisedAnswer,
-        nested?.verified_answer,
-        nested?.verifiedAnswer,
-        nested?.answer,
-        nested?.output,
-        nested?.text
-      );
-      if (nestedText) return nestedText;
-    }
-  }
-  return '';
-}
-
-/**
- * Extract the verified assistant answer from any Cloud Run Auditor Bridge or Vertex AI
- * payload shape: revised_answer || verified_answer || answer || output || text.
- */
-export function extractVerifiedAnswerFromPayload(data: Record<string, unknown> | null): string {
-  if (!data || typeof data !== 'object' || Array.isArray(data)) return '';
-  return pickFirstNonEmptyText(
-    data?.revised_answer,
-    data?.revisedAnswer,
-    data?.verified_answer,
-    data?.verifiedAnswer,
-    data?.answer,
-    data?.output,
-    data?.text
-  );
-}
-
-function sanitizeLinkChecks(raw: unknown): LinkCheckResult[] {
-  if (!Array.isArray(raw)) return [];
-  const results: LinkCheckResult[] = [];
-  for (const item of raw) {
-    if (!item || typeof item !== 'object') continue;
-    const obj = item as Record<string, unknown>;
-    const url = safeToString(obj?.url).trim();
-    if (!url) continue;
-    const rawStatus = obj?.status;
-    const status =
-      typeof rawStatus === 'number' && Number.isFinite(rawStatus)
-        ? rawStatus
-        : typeof rawStatus === 'string' && /^\d+$/.test(rawStatus.trim())
-        ? Number(rawStatus.trim())
-        : null;
-    results.push({
-      url,
-      ok: Boolean(obj?.ok),
-      status,
-      title: safeToString(obj?.title).trim(),
-      error: obj?.error ? safeToString(obj.error).trim() : undefined,
-    });
-  }
-  return results;
-}
-
-function sanitizeReferences(raw: unknown): AuditReference[] {
-  if (!Array.isArray(raw)) return [];
-  const results: AuditReference[] = [];
-  const seen = new Set<string>();
-  for (const item of raw) {
-    if (!item) continue;
-    let url = '';
-    let title = '';
-    if (typeof item === 'string') {
-      url = item.trim();
-      title = url;
-    } else if (typeof item === 'object') {
-      const obj = item as Record<string, unknown>;
-      url = safeToString(obj?.url ?? obj?.uri ?? obj?.href).trim();
-      title = safeToString(obj?.title ?? obj?.label ?? obj?.name).trim() || url;
-    }
-    if (url && isSafeHttpUrl(url) && !seen.has(url)) {
-      seen.add(url);
-      results.push({ title: title || url, url });
-    }
-  }
-  return results.slice(0, 16);
-}
-
-function sanitizeClaims(raw: unknown): Array<string | AuditClaim> {
-  if (!Array.isArray(raw)) return [];
-  const results: Array<string | AuditClaim> = [];
-  for (const item of raw) {
-    if (!item) continue;
-    if (typeof item === 'string') {
-      const cleaned = item.trim();
-      if (cleaned) results.push(cleaned);
-    } else if (typeof item === 'object' && !Array.isArray(item)) {
-      const obj = item as Record<string, unknown>;
-      const claimText = safeToString(
-        obj?.claim ?? obj?.statement ?? obj?.text ?? obj?.fact ?? ''
-      ).trim();
-      if (!claimText) continue;
-      const verdict = safeToString(obj?.verdict ?? obj?.status ?? '').trim() || undefined;
-      const justification =
-        safeToString(obj?.justification ?? obj?.reason ?? obj?.evidence ?? '').trim() || undefined;
-      results.push({ claim: claimText, verdict, justification });
-    }
-  }
-  return results.slice(0, 12);
-}
-
-/**
- * Strictly sanitize a pasted GCP OAuth2 access token without touching its characters
- * via textCleaner: removes optional "Bearer " prefix and all whitespace / line wraps.
- */
-export function sanitizeGcpToken(raw: string): string {
-  return String(raw || '')
-    .trim()
-    .replace(/^Bearer\s+/i, '')
-    .replace(/\s+/g, '');
-}
-
-// Per-conversation Vertex AI session ID cache (in memory)
-const conversationSessionCache = new Map<string, string>();
-
 const URL_REGEX = /https?:\/\/[^\s<>'"`\]\)]+/gi;
+const MARKDOWN_LINK_REGEX = /\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/gi;
+const OLLAMA_UNAVAILABLE_REGEX = /local ollama runtime|not currently running|not reachable/i;
+
+const APOLOGY_OR_FALLBACK_REGEX =
+  /^(?:i(?:'m| am) sorry|sorry\b|i apologize|apologies\b|i cannot|i can't|i am unable|unable to|no (?:draft )?answer was provided|there is no (?:substantive )?answer|the provided answer is|please provide (?:an? )?(?:draft|answer|response)|cannot (?:verify|audit))/i;
+
+const NEGATIVE_OR_INCOMPLETE_VERDICT_REGEX =
+  /\b(?:inaccurate|partially\s+accurate|unverified|failed|fail|not\s+applicable|n\/a|unverifiable|unsupported|disputed|false|incorrect|incomplete|refuted|contradicted|rejected|invalid)\b/i;
+
+const POSITIVE_VERDICT_REGEX =
+  /\b(?:accurate|verified|supported|correct|true|confirmed|mostly\s+accurate)\b/i;
+
+const SEARCH_TIMEOUT_OR_FALLBACK_REGEX =
+  /\b(?:(?:web[_\s-]*search|google\s+search|search(?:\s+(?:tool|engine|query|queries|request|lookup|api|service))?|lookup)\s+(?:has\s+|had\s+|was\s+|were\s+)?(?:timed?\s*out|timeout|failed|unavailable|unreachable|offline|blocked|disabled|errored|returned\s+(?:no|0|empty|an?\s+error)|did\s+not\s+return)|timed?\s*out\s+(?:while|during|when)?\s*(?:searching|fetching|querying|looking\s+up|retrieving|verifying)|search\s+time-?out|timeout\s+(?:error|occurred|while\s+searching|during\s+search)|(?:fall(?:ing|s)?\s+back|fell\s+back|fallback|rely(?:ing)?|relied|answering|answered|responding|responded|based\s+(?:solely|only|purely)?)\s+(?:on|to|from)\s+(?:my\s+|its\s+|the\s+model'?s\s+)?(?:internal|prior|general|parametric|pre-?trained|training|existing|built-?in)\s+knowledge|internal\s+knowledge\s+(?:only|fallback|instead)|without\s+(?:live\s+)?(?:web\s+search|external\s+verification|web\s+grounding|internet\s+access))\b/i;
+
+export function isExplicitPositiveOverallVerdict(verdict?: string): boolean {
+  const cleaned = cleanAsterText(verdict || '').trim();
+  if (!cleaned) return false;
+  if (NEGATIVE_OR_INCOMPLETE_VERDICT_REGEX.test(cleaned)) return false;
+  return POSITIVE_VERDICT_REGEX.test(cleaned);
+}
+
+export function criticReportIndicatesMissingGrounding(rawCriticReport?: string): boolean {
+  const text = safeToString(rawCriticReport).trim();
+  if (!text) return false;
+  return SEARCH_TIMEOUT_OR_FALLBACK_REGEX.test(text);
+}
+
+export type GroundingVerificationStatus =
+  | 'verified'
+  | 'unverified-no-sources'
+  | 'unverified-check-report'
+  | 'grounded-verdict-missing';
+
+/**
+ * Classify web-grounding verification status using the exact 4-case rule:
+ * 1. 0 clickable reference URLs OR search timeout/failure/internal-knowledge fallback -> 'unverified-no-sources'
+ * 2. 1+ clickable reference URLs AND positive OVERALL VERDICT (Accurate/Verified) -> 'verified'
+ * 3. 1+ clickable reference URLs AND negative/non-positive OVERALL VERDICT (Inaccurate/Unverified/etc.) -> 'unverified-check-report'
+ * 4. 1+ clickable reference URLs AND no OVERALL VERDICT found (no search error) -> 'grounded-verdict-missing'
+ */
+export function classifyGroundingAuditStatus(params: {
+  references: AuditReference[];
+  rawCriticReport?: string;
+  overallVerdict?: string;
+}): GroundingVerificationStatus {
+  const { references, rawCriticReport, overallVerdict } = params;
+  const validRefs = Array.isArray(references)
+    ? references.filter((r) => Boolean(r && typeof r.url === 'string' && isSafeHttpUrl(r.url)))
+    : [];
+
+  if (validRefs.length === 0 || criticReportIndicatesMissingGrounding(rawCriticReport)) {
+    return 'unverified-no-sources';
+  }
+
+  const cleanedVerdict = cleanAsterText(overallVerdict || '').trim();
+  if (!cleanedVerdict) {
+    return 'grounded-verdict-missing';
+  }
+
+  if (isExplicitPositiveOverallVerdict(cleanedVerdict)) {
+    return 'verified';
+  }
+
+  return 'unverified-check-report';
+}
+
+export function hasStrictWebGroundingVerification(params: {
+  references: AuditReference[];
+  rawCriticReport?: string;
+  overallVerdict?: string;
+}): boolean {
+  return classifyGroundingAuditStatus(params) === 'verified';
+}
+
+/**
+ * Resolve the effective display status for any AuditMetadata (including saved history),
+ * applying the exact 4-case verification badge rule so "No Web Sources" never displays
+ * when clickable reference URLs exist (unless critic_agent reported a search error/fallback).
+ */
+export function resolveDisplayAuditStatus(
+  audit?: AuditMetadata | null
+): AuditMetadata['status'] | null {
+  if (!audit || typeof audit !== 'object') return null;
+  if (audit.status === 'unverified' || audit.status === 'incomplete') {
+    return audit.status;
+  }
+
+  const trackBReportText = safeToString(audit.trackBCriticReport);
+  const currentReportText = safeToString(audit.critic_report || audit.auditReport);
+  const groundingReportText = trackBReportText || currentReportText;
+
+  // Collect all clickable reference URLs (matching AuditReportDrawer's Grounding Verification list)
+  const collectedRefs: AuditReference[] = [];
+  const seenUrls = new Set<string>();
+  const pushRef = (urlRaw: unknown) => {
+    const url = safeToString(urlRaw).trim();
+    if (!url || !isSafeHttpUrl(url) || seenUrls.has(url)) return;
+    seenUrls.add(url);
+    collectedRefs.push({ title: url, url });
+  };
+
+  if (Array.isArray(audit.references)) {
+    for (const r of audit.references) pushRef(typeof r === 'string' ? r : r?.url);
+  }
+  for (const r of extractReferencesFromCriticReport(trackBReportText)) pushRef(r.url);
+  for (const r of extractReferencesFromCriticReport(currentReportText)) pushRef(r.url);
+  if (Array.isArray(audit.sources)) {
+    for (const r of audit.sources) pushRef(typeof r === 'string' ? r : r?.url);
+  }
+  if (Array.isArray(audit.links)) {
+    for (const r of audit.links) pushRef(typeof r === 'string' ? r : r?.url);
+  }
+  if (Array.isArray(audit.urls)) {
+    for (const u of audit.urls) pushRef(u);
+  }
+  if (Array.isArray(audit.linkChecks)) {
+    for (const lc of audit.linkChecks) {
+      if (lc?.ok && lc.url) pushRef(lc.url);
+    }
+  }
+
+  const explicitTrackBVerdict = cleanAsterText(safeToString(audit.overallVerdict)).trim();
+  const parsedTrackBVerdict =
+    explicitTrackBVerdict ||
+    (trackBReportText
+      ? parseCriticReport(trackBReportText).overallVerdict
+      : !audit.diffPerformed
+      ? parseCriticReport(currentReportText).overallVerdict
+      : '');
+
+  const classified = classifyGroundingAuditStatus({
+    references: collectedRefs,
+    rawCriticReport: groundingReportText,
+    overallVerdict: parsedTrackBVerdict,
+  });
+
+  if (classified === 'verified') {
+    return audit.status === 'verified-corrected' ? 'verified-corrected' : 'verified';
+  }
+  return classified;
+}
 
 export function isSafeHttpUrl(rawUrl: string): boolean {
   try {
@@ -217,19 +234,312 @@ export function extractUrlsFromText(text: string): string[] {
       results.push(cleaned);
     }
   }
-  return results.slice(0, 10);
+  return results.slice(0, 16);
+}
+
+function deriveHostTitle(url: string): string {
+  try {
+    return new URL(url).hostname.replace(/^www\./i, '');
+  } catch {
+    return url;
+  }
+}
+
+export function isApologyOrFallbackText(text: string): boolean {
+  const normalized = cleanAsterText(text || '').trim();
+  if (!normalized || normalized.length < 16) return true;
+  if (APOLOGY_OR_FALLBACK_REGEX.test(normalized)) return true;
+  if (
+    /\b(?:meta-instruction|not a factual answer|no factual claims to verify|no draft answer provided|cannot verify this response)\b/i.test(
+      normalized
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Parse clickable Markdown links `[label](https://...)` and bare URLs from a
+ * critic_agent report, prioritizing both `### Reference` and `### References`
+ * headings as well as any inline links elsewhere in the report.
+ */
+export function extractReferencesFromCriticReport(rawReport: string): AuditReference[] {
+  if (!rawReport || typeof rawReport !== 'string') return [];
+
+  const refs: AuditReference[] = [];
+  const seenUrls = new Set<string>();
+
+  const pushRef = (rawTitle: string, rawUrl: string) => {
+    const cleanedUrl = rawUrl.trim().replace(/[.,;:!?'"\)\]\}]+$/, '');
+    if (!cleanedUrl || !isSafeHttpUrl(cleanedUrl) || seenUrls.has(cleanedUrl)) return;
+    seenUrls.add(cleanedUrl);
+    const cleanedTitle = rawTitle.replace(/[*_`]+/g, '').trim() || deriveHostTitle(cleanedUrl);
+    refs.push({ title: cleanedTitle, url: cleanedUrl });
+  };
+
+  // 1. Prioritize links under `### Reference` and `### References` headings
+  const referenceSectionRegex =
+    /(?:^|\n)#{1,6}\s*References?\b[^\n]*\n([\s\S]*?)(?=\n#{1,6}\s+\S|$)/gi;
+  let sectionMatch: RegExpExecArray | null;
+  while ((sectionMatch = referenceSectionRegex.exec(rawReport)) !== null) {
+    const sectionBody = sectionMatch[1] || '';
+    let mdMatch: RegExpExecArray | null;
+    const mdRe = new RegExp(MARKDOWN_LINK_REGEX.source, 'gi');
+    while ((mdMatch = mdRe.exec(sectionBody)) !== null) {
+      pushRef(mdMatch[1], mdMatch[2]);
+    }
+    for (const bareUrl of extractUrlsFromText(sectionBody)) {
+      pushRef(deriveHostTitle(bareUrl), bareUrl);
+    }
+  }
+
+  // 2. Also collect any Markdown links or bare URLs appearing anywhere else in the report
+  let globalMd: RegExpExecArray | null;
+  const globalMdRe = new RegExp(MARKDOWN_LINK_REGEX.source, 'gi');
+  while ((globalMd = globalMdRe.exec(rawReport)) !== null) {
+    pushRef(globalMd[1], globalMd[2]);
+  }
+  for (const bareUrl of extractUrlsFromText(rawReport)) {
+    pushRef(deriveHostTitle(bareUrl), bareUrl);
+  }
+
+  return refs.slice(0, 16);
+}
+
+function normalizeVerdictLabel(raw: string): string {
+  const cleaned = cleanAsterText(raw || '')
+    .replace(/^[\s:–—-]+/, '')
+    .replace(/[\s.]+$/, '')
+    .trim();
+  if (!cleaned) return '';
+
+  const lower = cleaned.toLowerCase();
+  if (/\bnot\s+applicable\b|\bn\/a\b/.test(lower)) return 'Not Applicable';
+  if (/\bpartially\s+accurate\b/.test(lower)) return 'Partially Accurate';
+  if (/\binaccurate\b/.test(lower)) return 'Inaccurate';
+  if (/\bunverified\b/.test(lower)) return 'Unverified';
+  if (/\bfailed\b|\bfail\b/.test(lower)) return 'Failed';
+  if (/\bdisputed\b/.test(lower)) return 'Disputed';
+  if (/\bunsupported\b|\bunverifiable\b/.test(lower)) return 'Unsupported';
+  if (/\brefuted\b|\bcontradicted\b|\bincorrect\b|\bfalse\b/.test(lower)) return 'Inaccurate';
+  if (/\baccurate\b/.test(lower)) return 'Accurate';
+  if (/\bverified\b|\bsupported\b|\bconfirmed\b|\bcorrect\b|\btrue\b/.test(lower)) return 'Accurate';
+  // Keep short custom verdict phrase (first clause up to 36 chars)
+  const firstClause = cleaned.split(/[.;\n]/)[0]?.trim() || cleaned;
+  return firstClause.length > 36 ? `${firstClause.slice(0, 33).trim()}...` : firstClause;
+}
+
+export interface ParsedCriticReport {
+  overallVerdict: string;
+  claims: AuditClaim[];
+  references: AuditReference[];
+}
+
+/**
+ * Parse extracted claims, individual claim verdicts (Accurate, Inaccurate,
+ * Not Applicable, Disputed, Unsupported, etc.), justifications, and OVERALL VERDICT
+ * directly from critic_agent's report text.
+ */
+export function parseCriticReport(rawReport: string): ParsedCriticReport {
+  const references = extractReferencesFromCriticReport(rawReport);
+  if (!rawReport || typeof rawReport !== 'string') {
+    return { overallVerdict: '', claims: [], references };
+  }
+
+  const normalized = rawReport.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+
+  // 1. Extract OVERALL VERDICT (handles inline `OVERALL VERDICT: Accurate`, `**Overall Verdict:** ...`,
+  //    or heading `### Overall Verdict\nAccurate`)
+  let overallVerdict = '';
+  const overallInlineMatch = normalized.match(
+    /(?:^|\n)(?:[-*•]\s*)?(?:#{1,6}\s*)?(?:\*{1,2})?(?:overall\s+(?:verdict|assessment|status)|final\s+verdict)(?:\*{1,2})?\s*[:\-–—]\s*([^\n]+)/i
+  );
+  if (overallInlineMatch && overallInlineMatch[1]) {
+    overallVerdict = normalizeVerdictLabel(overallInlineMatch[1]);
+  } else {
+    const overallHeadingMatch = normalized.match(
+      /(?:^|\n)#{1,6}\s*(?:overall\s+(?:verdict|assessment|status)|final\s+verdict)\b[^\n]*\n+([^\n]+)/i
+    );
+    if (overallHeadingMatch && overallHeadingMatch[1]) {
+      overallVerdict = normalizeVerdictLabel(overallHeadingMatch[1]);
+    }
+  }
+
+  // Strip the Reference(s) and Overall Verdict sections before scanning claim blocks
+  const bodyForClaims = normalized
+    .replace(/(?:^|\n)#{1,6}\s*References?\b[\s\S]*$/i, '')
+    .replace(
+      /(?:^|\n)(?:#{1,6}\s*|\*{1,2})?(?:overall\s+(?:verdict|assessment|status)|final\s+verdict)[\s\S]*$/i,
+      ''
+    );
+
+  const claims: AuditClaim[] = [];
+  const seenClaims = new Set<string>();
+
+  const pushClaim = (claimRaw: string, verdictRaw: string, justificationRaw?: string) => {
+    const claimText = cleanAsterText(claimRaw)
+      .replace(/^["'“”]+|["'“”]+$/g, '')
+      .trim();
+    if (!claimText || claimText.length < 8) return;
+    if (isApologyOrFallbackText(claimText)) return;
+    const key = claimText.toLowerCase().slice(0, 80);
+    if (seenClaims.has(key)) return;
+    seenClaims.add(key);
+
+    const verdict = normalizeVerdictLabel(verdictRaw);
+    const justification = justificationRaw ? cleanAsterText(justificationRaw).trim() : undefined;
+    claims.push({
+      claim: claimText,
+      verdict: verdict || undefined,
+      justification: justification || undefined,
+    });
+  };
+
+  // 2. Parse structured claim blocks (`Claim 1: ...`, `### Claim 1`, `- **Claim:** ...`, `1. **Claim:** ...`)
+  const claimHeaderRegex =
+    /(?:^|\n)(?:[-*•]\s*|\d+[.)]\s*|#{1,6}\s*)?(?:\*{1,2})?(?:claim|statement|fact)(?:\s*#?\d+)?(?:\*{1,2})?\s*[:\-–—]\s*/gi;
+  const headerMatches: Array<{ start: number; contentStart: number }> = [];
+  let hm: RegExpExecArray | null;
+  while ((hm = claimHeaderRegex.exec(bodyForClaims)) !== null) {
+    headerMatches.push({
+      start: hm.index,
+      contentStart: hm.index + hm[0].length,
+    });
+  }
+
+  for (let i = 0; i < headerMatches.length; i++) {
+    const start = headerMatches[i].contentStart;
+    const end = i + 1 < headerMatches.length ? headerMatches[i + 1].start : bodyForClaims.length;
+    const block = bodyForClaims.slice(start, end).trim();
+    if (!block) continue;
+
+    // Extract Verdict line/field inside this claim block
+    const verdictMatch = block.match(
+      /(?:^|\n|[|;])\s*(?:[-*•]\s*)?(?:\*{1,2})?(?:verdict|status|assessment|accuracy|result)(?:\*{1,2})?\s*[:\-–—]\s*([^\n|]+)/i
+    );
+    // Extract Justification / Explanation / Reasoning / Evidence inside this block
+    const justMatch = block.match(
+      /(?:^|\n)\s*(?:[-*•]\s*)?(?:\*{1,2})?(?:justification|reasoning|explanation|evidence|details|findings|notes?)(?:\*{1,2})?\s*[:\-–—]\s*([\s\S]+?)(?=\n\s*(?:[-*•]\s*)?(?:\*{1,2})?(?:verdict|status|assessment|part|claim|statement|reference)|$)/i
+    );
+
+    // Claim text is everything before Verdict/Justification fields
+    let claimPart = block;
+    const cutIndices = [verdictMatch?.index, justMatch?.index].filter(
+      (idx): idx is number => typeof idx === 'number' && idx >= 0
+    );
+    if (cutIndices.length > 0) {
+      claimPart = block.slice(0, Math.min(...cutIndices)).trim();
+    } else {
+      claimPart = block.split('\n')[0]?.trim() || block;
+    }
+
+    // Handle inline trailing verdict like `"..." (Accurate)` or `... - Inaccurate`
+    let inlineVerdict = verdictMatch?.[1] || '';
+    if (!inlineVerdict) {
+      const trailingParen = claimPart.match(
+        /\s*[\(\[]\s*(Accurate|Inaccurate|Partially Accurate|Not Applicable|Disputed|Unsupported|Unverifiable|Verified|Failed)\s*[\)\]]\.?$/i
+      );
+      if (trailingParen) {
+        inlineVerdict = trailingParen[1];
+        claimPart = claimPart.slice(0, trailingParen.index).trim();
+      }
+    }
+
+    pushClaim(claimPart, inlineVerdict, justMatch?.[1]);
+  }
+
+  // 3. Fallback pattern: numbered/bulleted items with explicit verdict tags (e.g., `- **Part 1:** ... Verdict: Accurate` or `1. Earth is flat — Inaccurate`)
+  if (claims.length === 0) {
+    const lines = bodyForClaims.split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i].trim();
+      if (!line) continue;
+      const inlineTagged = line.match(
+        /^(?:[-*•]|\d+[.)])\s+(.+?)\s*(?:—|--|->|\||:)\s*(?:\*{1,2})?(?:verdict\s*:\s*)?(Accurate|Inaccurate|Partially Accurate|Not Applicable|Disputed|Unsupported|Unverifiable|Verified|Failed)(?:\*{1,2})?(?:\s*[:\-–—.]\s*(.*))?$/i
+      );
+      if (inlineTagged) {
+        pushClaim(inlineTagged[1], inlineTagged[2], inlineTagged[3]);
+        continue;
+      }
+      const parenTagged = line.match(
+        /^(?:[-*•]|\d+[.)])\s+(.+?)\s*[\(\[]\s*(Accurate|Inaccurate|Partially Accurate|Not Applicable|Disputed|Unsupported|Unverifiable|Verified|Failed)\s*[\)\]]\.?\s*(.*)$/i
+      );
+      if (parenTagged) {
+        pushClaim(parenTagged[1], parenTagged[2], parenTagged[3]);
+      }
+    }
+  }
+
+  return {
+    overallVerdict,
+    claims: claims.slice(0, 12),
+    references,
+  };
+}
+
+/**
+ * Determine whether the audit should display as Verified vs Audit Incomplete:
+ * Only returns `'verified'` when `reviser_agent` returned a substantive answer
+ * AND `critic_agent` did NOT return an Inaccurate/Failed or Not Applicable verdict.
+ */
+export function evaluateAuditStatus(params: {
+  verifiedAnswer: string;
+  rawCriticReport: string;
+  overallVerdict: string;
+  claims: AuditClaim[];
+  references?: AuditReference[];
+}): GroundingVerificationStatus | 'incomplete' {
+  const { verifiedAnswer, rawCriticReport, overallVerdict, claims, references = [] } = params;
+
+  // 1. reviser_agent must return a substantive, non-apology answer
+  if (isApologyOrFallbackText(verifiedAnswer)) {
+    return 'incomplete';
+  }
+
+  // 2. Apply the 4-case grounding classification
+  const groundingStatus = classifyGroundingAuditStatus({
+    references,
+    rawCriticReport,
+    overallVerdict,
+  });
+  if (groundingStatus !== 'verified') {
+    return groundingStatus;
+  }
+
+  // 3. Check parsed claim verdicts when present
+  if (claims.length > 0) {
+    const hasNegativeClaim = claims.some(
+      (c) => c.verdict && NEGATIVE_OR_INCOMPLETE_VERDICT_REGEX.test(c.verdict)
+    );
+    const hasPositiveClaim = claims.some(
+      (c) => c.verdict && POSITIVE_VERDICT_REGEX.test(c.verdict)
+    );
+    if (hasNegativeClaim && !hasPositiveClaim) {
+      return 'unverified-check-report';
+    }
+    if (
+      claims.some(
+        (c) => c.verdict && /\b(?:inaccurate|failed|fail|not\s+applicable)\b/i.test(c.verdict)
+      )
+    ) {
+      return 'unverified-check-report';
+    }
+  }
+
+  return 'verified';
 }
 
 /**
  * Detect if the user explicitly supplied a pre-written draft prompt like:
- * "User Question: ... Draft LLM Answer: ..." (as tested in the Vertex AI Playground)
+ * "User Question: ... Draft LLM Answer: ..." or "Question: ... Answer: ..."
  */
 export function parseExplicitDraftPrompt(
   input: string
 ): { question: string; draft: string } | null {
-  const match = input.match(
-    /User\s+Question:\s*([\s\S]+?)\s*Draft\s+LLM\s+Answer:\s*([\s\S]+)/i
-  );
+  const match =
+    input.match(/User\s+Question:\s*([\s\S]+?)\s*Draft\s+LLM\s+Answer:\s*([\s\S]+)/i) ||
+    input.match(/^Question:\s*([\s\S]+?)\n+Answer:\s*([\s\S]+)/i);
   if (!match) return null;
   const question = match[1].trim();
   const draft = match[2].trim();
@@ -237,168 +547,159 @@ export function parseExplicitDraftPrompt(
   return { question, draft };
 }
 
-const AUDITOR_TIMEOUT_MS = 300000;
-const OLLAMA_UNAVAILABLE_REGEX = /local ollama runtime|not currently running|not reachable/i;
-
 export function normalizeAuditDraft(
-  question: string,
+  _question: string,
   rawDraft: string
 ): { effectiveDraft: string; hasRealDraft: boolean } {
   const cleaned = cleanAsterText(rawDraft || '');
   if (!cleaned || OLLAMA_UNAVAILABLE_REGEX.test(cleaned)) {
     return {
-      effectiveDraft: `Provide a direct, accurate, web-verified answer to: ${question.trim()}`,
+      effectiveDraft: AUDITOR_CONFIG.noDraftFallbackAnswer,
       hasRealDraft: false,
     };
   }
   return { effectiveDraft: cleaned, hasRealDraft: true };
 }
 
-export function buildStructuredAuditPrompt(
-  question: string,
-  draft: string,
-  linkChecks: LinkCheckResult[]
-): string {
-  const { effectiveDraft } = normalizeAuditDraft(question, draft);
-  let prompt = `User Question: ${question.trim()}\n\nDraft LLM Answer: ${effectiveDraft}`;
-  if (linkChecks.length > 0) {
-    const lines = ['\n\n[Automated Link Check Summary]'];
-    for (const item of linkChecks) {
-      if (item.ok) {
-        const titleNote = item.title ? ` | Page Title: "${item.title}"` : '';
-        lines.push(`- ${item.url} -> REACHABLE (HTTP ${item.status}${titleNote})`);
-      } else {
-        const statusStr = item.status ? `HTTP ${item.status}` : 'UNREACHABLE';
-        const errNote = item.error ? ` (${item.error})` : '';
-        lines.push(`- ${item.url} -> BROKEN / DEAD (${statusStr}${errNote})`);
-      }
-    }
-    lines.push(
-      'Instruction: Verify all factual claims and replace any broken, 404, unreachable, or hallucinated links with verified working official URLs.'
-    );
-    prompt += lines.join('\n');
-  }
-  prompt += `\n\n[${AUDITOR_CLEAN_STYLE_DIRECTIVE}]`;
-  return prompt;
+interface AdkEventPart {
+  text?: unknown;
+  thought?: unknown;
 }
 
-export function parseAdkSseStream(rawSse: string): {
-  auditReport: string;
+interface AdkEventObject {
+  author?: unknown;
+  content?: {
+    role?: unknown;
+    parts?: AdkEventPart[];
+  };
+  grounding_metadata?: {
+    grounding_chunks?: Array<{ web?: { uri?: string; title?: string } }>;
+  };
+  groundingMetadata?: {
+    groundingChunks?: Array<{ web?: { uri?: string; title?: string } }>;
+  };
+}
+
+function joinNonEmptyEventText(ev: AdkEventObject): string {
+  const parts = ev?.content?.parts;
+  if (!Array.isArray(parts)) return '';
+  return parts
+    .filter(
+      (part): part is AdkEventPart & { text: string } =>
+        Boolean(part) &&
+        typeof part.text === 'string' &&
+        part.text.trim().length > 0 &&
+        part.thought !== true
+    )
+    .map((part) => part.text)
+    .join('\n')
+    .trim();
+}
+
+/**
+ * Parse Google ADK api_server `/run` JSON event array:
+ * - Final verified answer: join all non-empty `part.text` strings from the LAST event
+ *   where `author === "reviser_agent"`.
+ * - Audit report, claims, overall verdict & links: join all non-empty `part.text` strings
+ *   from the LAST event where `author === "critic_agent"`, parse extracted claims + verdicts +
+ *   OVERALL VERDICT, and extract clickable Markdown links under `### Reference` / `### References`.
+ */
+export function parseAdkRunEvents(events: unknown): {
   verifiedAnswer: string;
+  auditReport: string;
+  rawCriticReport: string;
+  overallVerdict: string;
+  claims: AuditClaim[];
   references: AuditReference[];
+  auditStatus: GroundingVerificationStatus | 'incomplete';
 } {
-  const events: Array<Record<string, unknown>> = [];
-  for (const rawLine of rawSse.split(/\r?\n/)) {
-    let line = rawLine.trim();
-    if (!line) continue;
-    if (line.startsWith('data:')) {
-      line = line.slice(5).trim();
-    }
-    if (!line || line === '[DONE]') continue;
-    try {
-      const parsed = JSON.parse(line);
-      if (parsed && typeof parsed === 'object') {
-        events.push(parsed as Record<string, unknown>);
-      }
-    } catch {
-      // ignore non-JSON SSE control lines
-    }
+  if (!Array.isArray(events)) {
+    return {
+      verifiedAnswer: '',
+      auditReport: '',
+      rawCriticReport: '',
+      overallVerdict: '',
+      claims: [],
+      references: [],
+      auditStatus: 'incomplete',
+    };
   }
 
-  const criticParts: string[] = [];
-  const reviserParts: string[] = [];
-  const orderedTexts: Array<{ author: string; text: string }> = [];
-  const references: AuditReference[] = [];
-  const seenUrls = new Set<string>();
+  let lastReviserText = '';
+  let lastCriticText = '';
+  let lastModelText = '';
+  const groundingRefs: AuditReference[] = [];
+  const seenGrounding = new Set<string>();
 
-  for (const ev of events) {
-    const author = String(ev.author || '').trim().toLowerCase();
+  for (const rawEv of events) {
+    if (!rawEv || typeof rawEv !== 'object') continue;
+    const ev = rawEv as AdkEventObject;
+    const author = typeof ev.author === 'string' ? ev.author.trim() : '';
 
-    // Extract grounding metadata web chunks if present
-    const gm = (ev.grounding_metadata || ev.groundingMetadata) as
-      | Record<string, unknown>
-      | undefined;
-    if (gm && typeof gm === 'object') {
-      const chunks = (gm.grounding_chunks || gm.groundingChunks) as
-        | Array<Record<string, unknown>>
-        | undefined;
-      if (Array.isArray(chunks)) {
-        for (const ch of chunks) {
-          const web = ch?.web as { uri?: string; title?: string } | undefined;
-          if (web?.uri && isSafeHttpUrl(web.uri) && !seenUrls.has(web.uri)) {
-            seenUrls.add(web.uri);
-            references.push({
-              title: web.title || web.uri,
-              url: web.uri,
-            });
-          }
+    // Collect any ADK grounding metadata web chunks if present
+    const gm = ev.grounding_metadata || ev.groundingMetadata;
+    const chunks =
+      (gm && 'grounding_chunks' in gm ? gm.grounding_chunks : undefined) ||
+      (gm && 'groundingChunks' in gm ? gm.groundingChunks : undefined);
+    if (Array.isArray(chunks)) {
+      for (const ch of chunks) {
+        const uri = typeof ch?.web?.uri === 'string' ? ch.web.uri.trim() : '';
+        if (uri && isSafeHttpUrl(uri) && !seenGrounding.has(uri)) {
+          seenGrounding.add(uri);
+          groundingRefs.push({
+            title:
+              (typeof ch?.web?.title === 'string' && ch.web.title.trim()) || deriveHostTitle(uri),
+            url: uri,
+          });
         }
       }
     }
 
-    // Extract text parts (excluding model internal thoughts) or top-level answer fields
-    let text = '';
-    const content = ev.content as
-      | { parts?: Array<{ text?: string; thought?: boolean }> }
-      | undefined;
-    if (content && Array.isArray(content.parts)) {
-      text = content.parts
-        .filter((p) => p && typeof p.text === 'string' && !p.thought)
-        .map((p) => p.text || '')
-        .join('')
-        .trim();
-    } else {
-      text = extractVerifiedAnswerFromPayload(ev);
-    }
-
+    const text = joinNonEmptyEventText(ev);
     if (!text) continue;
-    orderedTexts.push({ author, text });
-    if (author.includes('critic')) {
-      criticParts.push(text);
-    } else if (
-      author.includes('reviser') ||
-      author.includes('revise') ||
-      Boolean(
-        pickFirstNonEmptyText(
-          ev?.revised_answer,
-          ev?.revisedAnswer,
-          ev?.verified_answer,
-          ev?.verifiedAnswer
-        )
-      )
-    ) {
-      reviserParts.push(text);
+
+    if (author === 'reviser_agent') {
+      lastReviserText = text;
+    } else if (author === 'critic_agent') {
+      lastCriticText = text;
+    }
+
+    if (ev?.content?.role !== 'user') {
+      lastModelText = text;
     }
   }
 
-  let auditReport = criticParts.join('\n\n').trim();
-  let verifiedAnswer = reviserParts.join('\n\n').trim();
+  const rawVerified = lastReviserText || lastModelText || lastCriticText;
+  const rawCritic = lastCriticText;
+  const parsedCritic = parseCriticReport(rawCritic);
 
-  if (!auditReport && orderedTexts.length > 0) {
-    auditReport = orderedTexts[0].text;
-  }
-  if (!verifiedAnswer && orderedTexts.length > 0) {
-    verifiedAnswer = orderedTexts[orderedTexts.length - 1].text;
+  // Merge references from critic_agent markdown links (including ### Reference / ### References) + grounding chunks
+  const mergedRefs: AuditReference[] = [];
+  const seenUrls = new Set<string>();
+  for (const ref of [...parsedCritic.references, ...groundingRefs]) {
+    if (!ref.url || seenUrls.has(ref.url)) continue;
+    seenUrls.add(ref.url);
+    mergedRefs.push(ref);
   }
 
-  // Also collect any verified links mentioned in the critic report
-  for (const url of extractUrlsFromText(auditReport)) {
-    if (!seenUrls.has(url)) {
-      seenUrls.add(url);
-      let label = url;
-      try {
-        label = new URL(url).hostname;
-      } catch {
-        // fallback to url
-      }
-      references.push({ title: label, url });
-    }
-  }
+  const finalRefs = mergedRefs.slice(0, 16);
+  const cleanedVerified = cleanAsterText(rawVerified);
+  const auditStatus = evaluateAuditStatus({
+    verifiedAnswer: lastReviserText ? cleanAsterText(lastReviserText) : cleanedVerified,
+    rawCriticReport: rawCritic,
+    overallVerdict: parsedCritic.overallVerdict,
+    claims: parsedCritic.claims,
+    references: finalRefs,
+  });
 
   return {
-    auditReport: cleanAuditReportText(auditReport),
-    verifiedAnswer: cleanAsterText(verifiedAnswer),
-    references: references.slice(0, 12),
+    verifiedAnswer: cleanedVerified,
+    auditReport: cleanAuditReportText(rawCritic),
+    rawCriticReport: rawCritic,
+    overallVerdict: parsedCritic.overallVerdict,
+    claims: parsedCritic.claims,
+    references: finalRefs,
+    auditStatus,
   };
 }
 
@@ -409,432 +710,649 @@ export interface BridgeHealthStatus {
   authError?: string | null;
 }
 
+/**
+ * Probe the Google ADK api_server on Render via GET /list-apps (with /health fallback).
+ */
 export async function probeAuditorBridge(
-  bridgeUrl: string = VERTEX_AUDITOR_CONFIG.defaultBridgeUrl
+  bridgeUrl: string = AUDITOR_CONFIG.defaultBridgeUrl
 ): Promise<BridgeHealthStatus> {
   const base = normalizeBridgeUrl(bridgeUrl);
-  const timeoutMs = /^https?:\/\/(127\.0\.0\.1|localhost)(:|\/|$)/i.test(base) ? 1400 : 15000;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    const controller = new AbortController();
-    timer = setTimeout(() => controller.abort(), timeoutMs);
-    const res = await fetch(`${base}/health`, {
-      method: 'GET',
-      signal: controller.signal,
-    });
-    if (!res.ok) {
-      return { connected: false, authReady: false };
-    }
-    const rawText = await res.text().catch(() => '');
-    let data: Record<string, unknown> = {};
+  const timeoutMs = /^https?:\/\/(127\.0\.0\.1|localhost)(:|\/|$)/i.test(base) ? 2000 : 20000;
+
+  const tryEndpoint = async (path: string): Promise<BridgeHealthStatus | null> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const parsed = rawText ? JSON.parse(rawText) : {};
-      if (parsed && typeof parsed === 'object') {
-        data = parsed as Record<string, unknown>;
+      const controller = new AbortController();
+      timer = setTimeout(() => controller.abort(), timeoutMs);
+      const res = await fetch(`${base}${path}`, {
+        method: 'GET',
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        return null;
       }
+      return {
+        connected: true,
+        authReady: true,
+        agent: AUDITOR_CONFIG.agentName,
+        authError: null,
+      };
     } catch {
-      return { connected: false, authReady: false };
+      return null;
+    } finally {
+      if (timer) clearTimeout(timer);
     }
-    return {
-      connected: true,
-      authReady: Boolean(data?.authReady ?? data?.ok ?? true),
-      agent: safeToString(data?.agent).trim() || VERTEX_AUDITOR_CONFIG.agentName,
-      authError: data?.authError ? safeToString(data.authError).trim() : null,
-    };
-  } catch {
-    return { connected: false, authReady: false };
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
+  };
+
+  const listAppsStatus = await tryEndpoint('/list-apps');
+  if (listAppsStatus) return listAppsStatus;
+
+  const healthStatus = await tryEndpoint('/health');
+  if (healthStatus) return healthStatus;
+
+  return { connected: false, authReady: false };
 }
 
-async function runLinkPreChecksViaServer(draft: string): Promise<LinkCheckResult[]> {
-  const urls = extractUrlsFromText(draft);
-  if (urls.length === 0) return [];
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 7000);
-    const res = await fetch('/api/check-links', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      signal: controller.signal,
-      body: JSON.stringify({ urls }),
-    });
-    clearTimeout(timer);
-    if (res.ok) {
-      const data = await res.json();
-      if (Array.isArray(data.results)) {
-        return data.results;
-      }
+function generateRandomUuid(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    try {
+      return crypto.randomUUID();
+    } catch {
+      // fallback
     }
-  } catch {
-    // Non-fatal; auditor will still verify links via search
   }
-  return [];
+  return `${Math.random().toString(36).slice(2, 10)}_${Date.now().toString(36)}`;
 }
 
-class VertexHttpError extends Error {
-  status: number;
-  constructor(status: number, message: string) {
-    super(message);
-    this.name = 'VertexHttpError';
-    this.status = status;
-  }
-}
-
-function formatVertexErrorBody(rawBody: string, status: number): string {
-  try {
-    const parsed = JSON.parse(rawBody);
-    const msg = parsed?.error?.message || parsed?.message;
-    if (typeof msg === 'string' && msg.trim()) {
-      return `HTTP ${status}: ${msg.trim()}`;
-    }
-  } catch {
-    // plain text fallback
-  }
-  const compact = rawBody.replace(/\s+/g, ' ').trim().slice(0, 220);
-  return compact ? `HTTP ${status}: ${compact}` : `HTTP ${status}`;
+function generateSessionId(conversationId?: string): string {
+  const cleaned = safeToString(conversationId)
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]/g, '');
+  if (cleaned) return cleaned;
+  return `sess_${generateRandomUuid()}`;
 }
 
 /**
- * Direct browser fetch() check against Vertex AI :query (async_create_session)
- * to confirm the pasted GCP OAuth2 token is valid and reachable.
+ * Strip both completed `<think>...</think>` blocks and any in-progress `<think>...`
+ * tag while tokens are actively streaming from Ollama.
  */
-export async function verifyGcpAccessToken(rawToken: string): Promise<{
-  ok: boolean;
-  sessionId?: string;
-  status?: number;
-  message: string;
-}> {
-  const cleanToken = sanitizeGcpToken(rawToken);
-  if (!cleanToken) {
-    return { ok: false, message: 'Paste a token from `gcloud auth print-access-token` first.' };
+export function cleanStreamingDraftText(raw: string): string {
+  if (!raw) return '';
+  const withoutOpenThink = raw
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/<think>[\s\S]*$/gi, '');
+  return cleanAsterText(withoutOpenThink);
+}
+
+export interface StreamLocalOllamaInput {
+  model: string;
+  systemPrompt: string;
+  history: Array<{ role: 'user' | 'assistant'; content: string }>;
+  responseTokens?: number;
+  hasDocSources?: boolean;
+  signal: AbortSignal;
+  onToken?: (partialDraft: string) => void;
+}
+
+export interface StreamLocalOllamaResult {
+  completed: boolean;
+  aborted: boolean;
+  reachable: boolean;
+  draft: string;
+}
+
+/**
+ * Track A (Local Speculative Draft — Ollama):
+ * Streams response tokens from `http://127.0.0.1:11434/api/chat` (`stream: true`)
+ * with an external AbortSignal so Track B can cancel it immediately if Track B wins.
+ */
+export async function streamLocalOllamaDraft(
+  input: StreamLocalOllamaInput
+): Promise<StreamLocalOllamaResult> {
+  const { model, systemPrompt, history, responseTokens, hasDocSources, signal, onToken } = input;
+  let accumulatedRaw = '';
+
+  if (signal.aborted) {
+    return { completed: false, aborted: true, reachable: true, draft: '' };
   }
 
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), AUDITOR_TIMEOUT_MS);
-    const res = await fetch(VERTEX_AUDITOR_CONFIG.queryEndpoint, {
+    const res = await fetch('http://127.0.0.1:11434/api/chat', {
       method: 'POST',
-      signal: controller.signal,
-      headers: {
-        Authorization: `Bearer ${cleanToken}`,
-        'Content-Type': 'application/json',
-      },
+      headers: { 'Content-Type': 'application/json' },
+      signal,
       body: JSON.stringify({
-        class_method: 'async_create_session',
-        input: { user_id: VERTEX_AUDITOR_CONFIG.userId },
+        model,
+        think: false,
+        stream: true,
+        options: {
+          temperature: 0.3,
+          repeat_penalty: 1.08,
+          num_predict: Math.max(responseTokens || 512, 512),
+          num_ctx: hasDocSources ? 4096 : 2048,
+        },
+        messages: [
+          { role: 'system', content: systemPrompt },
+          ...history.slice(-8),
+        ],
       }),
     });
-    clearTimeout(timer);
 
     if (!res.ok) {
-      const errBody = await res.text().catch(() => '');
+      return { completed: false, aborted: false, reachable: false, draft: '' };
+    }
+
+    // Handle non-streaming fallback or readable NDJSON stream
+    if (!res.body || typeof res.body.getReader !== 'function') {
+      const data = await res.json().catch(() => null);
+      const rawContent = typeof data?.message?.content === 'string' ? data.message.content : '';
+      const cleaned = cleanStreamingDraftText(rawContent);
+      if (cleaned && !signal.aborted) {
+        onToken?.(cleaned);
+        return { completed: true, aborted: false, reachable: true, draft: cleaned };
+      }
+      return { completed: false, aborted: signal.aborted, reachable: true, draft: cleaned };
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let doneFlag = false;
+
+    while (!signal.aborted) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+
+      const lines = buffer.split('\n');
+      buffer = lines.pop() ?? '';
+
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        try {
+          const parsed = JSON.parse(line) as {
+            message?: { content?: unknown };
+            done?: boolean;
+          };
+          if (typeof parsed?.message?.content === 'string' && parsed.message.content.length > 0) {
+            accumulatedRaw += parsed.message.content;
+            if (!signal.aborted) {
+              const cleanedPartial = cleanStreamingDraftText(accumulatedRaw);
+              if (cleanedPartial) {
+                onToken?.(cleanedPartial);
+              }
+            }
+          }
+          if (parsed?.done === true) {
+            doneFlag = true;
+          }
+        } catch {
+          // ignore malformed partial line
+        }
+      }
+    }
+
+    // Flush remaining buffer if not aborted
+    if (!signal.aborted && buffer.trim()) {
+      try {
+        const parsed = JSON.parse(buffer.trim()) as {
+          message?: { content?: unknown };
+          done?: boolean;
+        };
+        if (typeof parsed?.message?.content === 'string' && parsed.message.content.length > 0) {
+          accumulatedRaw += parsed.message.content;
+        }
+        if (parsed?.done === true) {
+          doneFlag = true;
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    if (signal.aborted) {
+      try {
+        await reader.cancel();
+      } catch {
+        // ignore
+      }
       return {
-        ok: false,
-        status: res.status,
-        message: formatVertexErrorBody(errBody, res.status),
+        completed: false,
+        aborted: true,
+        reachable: true,
+        draft: cleanStreamingDraftText(accumulatedRaw),
       };
     }
 
-    const json = await res.json();
-    const sessionId = String(json?.output?.id || json?.id || '');
+    const finalDraft = cleanStreamingDraftText(accumulatedRaw);
+    if (finalDraft) {
+      onToken?.(finalDraft);
+    }
     return {
-      ok: true,
-      sessionId: sessionId || undefined,
-      message: 'Token Valid & Connected',
+      completed: Boolean(finalDraft) && (doneFlag || accumulatedRaw.length > 0),
+      aborted: false,
+      reachable: true,
+      draft: finalDraft,
     };
   } catch (err) {
-    const msg = err instanceof Error ? err.message : 'Direct browser request to Vertex AI failed.';
+    const isAbort =
+      signal.aborted ||
+      (err instanceof Error && (err.name === 'AbortError' || /abort/i.test(err.message)));
     return {
-      ok: false,
-      message: `Browser fetch error: ${msg}`,
+      completed: false,
+      aborted: isAbort,
+      reachable: isAbort,
+      draft: cleanStreamingDraftText(accumulatedRaw),
     };
   }
 }
 
+interface AdkRunTransportResult {
+  ok: boolean;
+  events?: unknown[];
+  errorReason?: string;
+}
+
 /**
- * Generate a Cloud Preview draft directly from the browser via Vertex AI REST
- * (gemini-2.5-flash:generateContent) using the user's temporary GCP OAuth2 token.
- * Bypasses server.ts completely so Cloud Run never overwrites the Authorization header.
+ * Shared Google ADK api_server `/run` transport with HTTP 404 session-creation fallback
+ * (`POST /apps/app/users/aster_user/sessions/<sessionId>` with `{}`) and 90-second timeout.
  */
-export async function generateVertexPreviewDraftDirect(params: {
-  message: string;
-  accessToken: string;
-  history?: Array<{ role: string; content: string }>;
-  systemInstruction?: string;
-  context?: string;
-}): Promise<{ reply: string; model: string } | null> {
-  const cleanToken = sanitizeGcpToken(params.accessToken);
-  if (!cleanToken) return null;
+async function executeAdkRunRequest(params: {
+  bridgeBase: string;
+  sessionId: string;
+  messageText: string;
+  timeoutMs?: number;
+}): Promise<AdkRunTransportResult> {
+  const { bridgeBase, sessionId, messageText, timeoutMs = AUDITOR_CONFIG.timeoutMs } = params;
 
-  const fullInstruction = [
-    ASTER_SYSTEM_PROMPT,
-    'Keep your answer concise, factual, and directly focused on the user question. ' +
-      'For natural-language math requests, state the exact result clearly in the first sentence.',
-    params.systemInstruction ? `Additional user instructions: ${params.systemInstruction.trim()}` : '',
-  ]
-    .filter(Boolean)
-    .join('\n\n');
+  const runPayload = {
+    appName: AUDITOR_CONFIG.appName,
+    userId: AUDITOR_CONFIG.userId,
+    sessionId,
+    newMessage: {
+      role: 'user',
+      parts: [{ text: messageText }],
+    },
+  };
 
-  const promptSections: string[] = [];
-  if (params.context && params.context.trim()) {
-    promptSections.push(`Reference context from local documents:\n${params.context.trim()}`);
-  }
-  const recent = Array.isArray(params.history) ? params.history.slice(-8) : [];
-  if (recent.length > 0) {
-    const transcript = recent
-      .filter((h) => h && typeof h.content === 'string' && h.content.trim())
-      .map((h) => `${h.role === 'user' ? 'User' : 'Aster'}: ${h.content.trim()}`)
-      .join('\n');
-    if (transcript) {
-      promptSections.push(`Recent conversation:\n${transcript}`);
-    }
-  }
-  promptSections.push(`User question: ${params.message.trim()}`);
-  const combinedInput = promptSections.join('\n\n');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
 
-  // 1. Direct browser fetch() to Vertex AI gemini-2.5-flash:generateContent
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), AUDITOR_TIMEOUT_MS);
-    const vertexRes = await fetch(VERTEX_AUDITOR_CONFIG.geminiDraftEndpoint, {
-      method: 'POST',
-      signal: controller.signal,
-      headers: {
-        Authorization: `Bearer ${cleanToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        systemInstruction: {
-          role: 'system',
-          parts: [{ text: fullInstruction }],
-        },
-        contents: [
-          {
-            role: 'user',
-            parts: [{ text: combinedInput }],
-          },
-        ],
-        generationConfig: {
-          temperature: 0.3,
-          maxOutputTokens: 1024,
-        },
-      }),
-    });
-    clearTimeout(timer);
+    const postRun = () =>
+      fetch(`${bridgeBase}/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify(runPayload),
+      });
 
-    if (vertexRes.ok) {
-      const data = await vertexRes.json();
-      const parts = (data?.candidates?.[0]?.content?.parts || []) as Array<{
-        text?: string;
-        thought?: boolean;
-      }>;
-      const rawText = parts
-        .filter((p) => p && typeof p.text === 'string' && !p.thought)
-        .map((p) => p.text || '')
-        .join('')
-        .trim();
-      const cleaned = cleanAsterText(rawText);
-      if (cleaned) {
+    let res = await postRun();
+
+    // If /run returns HTTP 404 (session not found), create the session first and retry /run
+    if (res.status === 404) {
+      const sessionUrl = `${bridgeBase}/apps/${AUDITOR_CONFIG.appName}/users/${AUDITOR_CONFIG.userId}/sessions/${encodeURIComponent(
+        sessionId
+      )}`;
+      const createRes = await fetch(sessionUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({}),
+      });
+
+      if (!createRes.ok && createRes.status !== 409) {
+        const errSnippet = (await createRes.text().catch(() => '')).slice(0, 220).trim();
         return {
-          reply: cleaned,
-          model: 'gemini-2.5-flash (Vertex Direct Draft)',
+          ok: false,
+          errorReason: `ADK session creation failed (HTTP ${createRes.status})${
+            errSnippet ? `: ${errSnippet}` : '.'
+          }`,
         };
       }
-      return null;
+
+      res = await postRun();
     }
 
-    // Vertex AI returned an explicit HTTP response directly — do NOT route through server.ts
-    return null;
-  } catch {
-    // 2. Only if browser CORS blocked direct fetch, fall back to /api/chat with token in JSON body
-    // (NEVER in the Authorization header to server.ts!)
-    try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), AUDITOR_TIMEOUT_MS);
-      const fallbackRes = await fetch('/api/chat', {
-        method: 'POST',
-        signal: controller.signal,
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          message: params.message,
-          history: params.history || [],
-          systemInstruction: params.systemInstruction,
-          context: params.context,
-          gcpAccessToken: cleanToken,
-        }),
-      });
-      clearTimeout(timer);
-      if (fallbackRes.ok) {
-        const data = await fallbackRes.json();
-        if (data.ok && typeof data.reply === 'string') {
-          const cleaned = cleanAsterText(data.reply);
-          if (cleaned) {
-            return {
-              reply: cleaned,
-              model: data.model || 'gemini-2.5-flash (Vertex Preview Draft)',
-            };
-          }
+    const rawBody = await res.text().catch(() => '');
+
+    if (!res.ok) {
+      let detail = '';
+      try {
+        const parsedErr = rawBody ? JSON.parse(rawBody) : null;
+        if (parsedErr && typeof parsedErr === 'object') {
+          const obj = parsedErr as Record<string, unknown>;
+          detail = safeToString(obj?.detail ?? obj?.error ?? obj?.message).trim();
         }
+      } catch {
+        detail = rawBody.replace(/\s+/g, ' ').trim().slice(0, 200);
       }
-    } catch {
-      // Gracefully skip preview draft — Online Verified Mode still proceeds to llm-auditor-30982
+      return {
+        ok: false,
+        errorReason: `Auditor server returned HTTP ${res.status}${detail ? `: ${detail}` : '.'}`,
+      };
     }
-    return null;
+
+    let parsedJson: unknown = null;
+    try {
+      parsedJson = rawBody ? JSON.parse(rawBody) : null;
+    } catch {
+      parsedJson = null;
+    }
+
+    if (!Array.isArray(parsedJson)) {
+      return {
+        ok: false,
+        errorReason: 'Auditor server returned an empty or unexpected ADK event response.',
+      };
+    }
+
+    return { ok: true, events: parsedJson };
+  } catch (err) {
+    const isAbort =
+      err instanceof Error && (err.name === 'AbortError' || /abort/i.test(err.message));
+    return {
+      ok: false,
+      errorReason: isAbort
+        ? 'Auditor server request timed out after 90s while waking up. Please retry once the server is warm.'
+        : err instanceof Error
+        ? err.message
+        : `Could not reach auditor server at ${bridgeBase}.`,
+    };
+  } finally {
+    clearTimeout(timer);
   }
 }
 
 /**
- * Request an initial draft from the server-side Gemini API route (/api/gemini-draft)
- * using process.env.GEMINI_API_KEY when local Ollama (127.0.0.1:11434) is unreachable.
- * Returns null cleanly if skipped/unavailable so Online Verified Mode proceeds directly
- * to the Cloud Run Auditor Bridge.
+ * Evaluate Track B's own blind verification outcome:
+ * - 'incomplete': Track B failed to produce a substantive answer.
+ * - 'unverified-no-sources': 0 clickable reference URLs OR search timeout/failure/internal-knowledge fallback.
+ * - 'verified': 1+ clickable reference URLs AND positive OVERALL VERDICT (Accurate/Verified).
+ * - 'unverified-check-report': 1+ clickable reference URLs AND negative OVERALL VERDICT (Inaccurate/Unverified/etc.).
+ * - 'grounded-verdict-missing': 1+ clickable reference URLs AND no OVERALL VERDICT found (no search error).
  */
-export async function generateGeminiDraftViaServer(params: {
-  message: string;
-  history?: Array<{ role: string; content: string }>;
-  systemInstruction?: string;
-  context?: string;
-}): Promise<{ reply: string; model: string } | null> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    const controller = new AbortController();
-    timer = setTimeout(() => controller.abort(), 45000);
-    const res = await fetch('/api/gemini-draft', {
-      method: 'POST',
-      signal: controller.signal,
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        message: params.message,
-        history: params.history || [],
-        systemInstruction: params.systemInstruction,
-        context: params.context,
-      }),
-    });
-    if (!res.ok) return null;
-    const data = (await res.json().catch(() => null)) as Record<string, unknown> | null;
-    if (!data || !data.ok) return null;
-    const cleaned = cleanAsterText(safeToString(data.reply));
-    if (!cleaned) return null;
-    return {
-      reply: cleaned,
-      model: safeToString(data.model).trim() || 'gemini-helium (Cloud Draft)',
-    };
-  } catch {
-    return null;
-  } finally {
-    if (timer) clearTimeout(timer);
+export function evaluateTrackBStatus(params: {
+  verifiedAnswer: string;
+  overallVerdict: string;
+  rawCriticReport?: string;
+  references?: AuditReference[];
+}): GroundingVerificationStatus | 'incomplete' {
+  const { verifiedAnswer, overallVerdict, rawCriticReport = '', references = [] } = params;
+  const cleaned = cleanAsterText(verifiedAnswer || '').trim();
+  if (!cleaned || isApologyOrFallbackText(cleaned)) {
+    return 'incomplete';
   }
+  const classified = classifyGroundingAuditStatus({
+    references,
+    rawCriticReport,
+    overallVerdict,
+  });
+  if (classified === 'verified' && /^\s*(?:\*{0,2})?unverified(?:\*{0,2})?\b/i.test(cleaned)) {
+    return 'unverified-check-report';
+  }
+  return classified;
 }
 
-async function callVertexDirectlyFromBrowser(params: {
+export interface BlindAdkVerificationInput {
   question: string;
-  draft: string;
   conversationId: string;
-  accessToken: string;
-  linkChecks: LinkCheckResult[];
-}): Promise<{
-  sessionId: string;
+  bridgeUrl?: string;
+}
+
+export interface BlindAdkVerificationOutput {
+  ok: boolean;
   verifiedAnswer: string;
-  auditReport: string;
-  references: AuditReference[];
-}> {
-  const { question, draft, conversationId, accessToken, linkChecks } = params;
-  const cleanToken = sanitizeGcpToken(accessToken);
-  const authHeaders = {
-    Authorization: `Bearer ${cleanToken}`,
-    'Content-Type': 'application/json',
-  };
+  audit: AuditMetadata;
+}
 
-  const createSession = async (): Promise<string> => {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), AUDITOR_TIMEOUT_MS);
-    try {
-      const sessionRes = await fetch(VERTEX_AUDITOR_CONFIG.queryEndpoint, {
-        method: 'POST',
-        signal: controller.signal,
-        headers: authHeaders,
-        body: JSON.stringify({
-          class_method: 'async_create_session',
-          input: { user_id: VERTEX_AUDITOR_CONFIG.userId },
-        }),
-      });
-      if (!sessionRes.ok) {
-        const errBody = await sessionRes.text().catch(() => '');
-        throw new VertexHttpError(
-          sessionRes.status,
-          `Vertex AI session creation failed (${formatVertexErrorBody(errBody, sessionRes.status)})`
-        );
-      }
-      const sessionJson = await sessionRes.json();
-      const sid = String(sessionJson?.output?.id || sessionJson?.id || '');
-      if (!sid) {
-        throw new VertexHttpError(502, 'Vertex AI session response did not include a session ID.');
-      }
-      conversationSessionCache.set(conversationId, sid);
-      return sid;
-    } finally {
-      clearTimeout(timer);
-    }
-  };
+/**
+ * Track B (Blind Independent Verification — Render):
+ * Sends ONLY the user's raw message in `newMessage.parts[0].text` (no Ollama draft,
+ * no "Answer:" or web_search wrapper) so verification is completely unbiased.
+ * Extracts the final answer from the last non-empty `reviser_agent` event and preserves
+ * clickable Markdown links from `critic_agent`'s `### Reference` / `### References` section.
+ */
+export async function runBlindAdkVerification(
+  input: BlindAdkVerificationInput
+): Promise<BlindAdkVerificationOutput> {
+  const { question, conversationId } = input;
+  const bridgeBase = normalizeBridgeUrl(input.bridgeUrl);
+  const sessionId = generateSessionId(conversationId);
+  const isLocalHost = /^https?:\/\/(127\.0\.0\.1|localhost)(:|\/|$)/i.test(bridgeBase);
 
-  // 1. Create or reuse Vertex AI ADK session
-  let sessionId = conversationSessionCache.get(conversationId) || '';
-  if (!sessionId) {
-    sessionId = await createSession();
+  const transportRes = await executeAdkRunRequest({
+    bridgeBase,
+    sessionId,
+    messageText: question.trim(),
+  });
+
+  if (!transportRes.ok || !Array.isArray(transportRes.events)) {
+    return {
+      ok: false,
+      verifiedAnswer: '',
+      audit: {
+        status: 'unverified',
+        agentName: AUDITOR_CONFIG.agentName,
+        transport: isLocalHost ? 'local-bridge' : 'render-adk',
+        sessionId,
+        errorReason:
+          transportRes.errorReason ||
+          'Auditor server returned an empty or unexpected ADK event response.',
+        auditedAt: new Date().toISOString(),
+      },
+    };
   }
 
-  // 2. Stream audit via async_stream_query (300s timeout for multi-claim web audits)
-  const structuredPrompt = buildStructuredAuditPrompt(question, draft, linkChecks);
-  const executeStream = async (sid: string): Promise<{ res: Response; rawSse: string }> => {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), AUDITOR_TIMEOUT_MS);
-    try {
-      const res = await fetch(VERTEX_AUDITOR_CONFIG.streamQueryEndpoint, {
-        method: 'POST',
-        signal: controller.signal,
-        headers: {
-          ...authHeaders,
-          Accept: 'text/event-stream',
-        },
-        body: JSON.stringify({
-          class_method: 'async_stream_query',
-          input: {
-            user_id: VERTEX_AUDITOR_CONFIG.userId,
-            session_id: sid,
-            message: structuredPrompt,
-          },
-        }),
-      });
-      const rawSse = await res.text().catch(() => '');
-      return { res, rawSse };
-    } finally {
-      clearTimeout(timer);
-    }
-  };
-
-  let streamAttempt = await executeStream(sessionId);
-  if (streamAttempt.res.status === 400 || streamAttempt.res.status === 404) {
-    conversationSessionCache.delete(conversationId);
-    sessionId = await createSession();
-    streamAttempt = await executeStream(sessionId);
+  const parsed = parseAdkRunEvents(transportRes.events);
+  const finalVerified = parsed.verifiedAnswer || parsed.auditReport;
+  if (!finalVerified) {
+    return {
+      ok: false,
+      verifiedAnswer: '',
+      audit: {
+        status: 'unverified',
+        agentName: AUDITOR_CONFIG.agentName,
+        transport: isLocalHost ? 'local-bridge' : 'render-adk',
+        sessionId,
+        errorReason: 'Auditor server returned an empty response with no reviser_agent answer.',
+        auditedAt: new Date().toISOString(),
+      },
+    };
   }
 
-  if (!streamAttempt.res.ok) {
-    throw new VertexHttpError(
-      streamAttempt.res.status,
-      `Vertex AI streamQuery failed (${formatVertexErrorBody(streamAttempt.rawSse, streamAttempt.res.status)})`
-    );
-  }
-
-  const parsed = parseAdkSseStream(streamAttempt.rawSse);
+  const trackBStatus = evaluateTrackBStatus({
+    verifiedAnswer: finalVerified,
+    overallVerdict: parsed.overallVerdict,
+    rawCriticReport: parsed.rawCriticReport,
+    references: parsed.references,
+  });
 
   return {
-    sessionId,
-    verifiedAnswer: parsed.verifiedAnswer || parsed.auditReport || draft,
-    auditReport: parsed.auditReport,
-    references: parsed.references,
+    ok: trackBStatus === 'verified',
+    verifiedAnswer: finalVerified,
+    audit: {
+      status: trackBStatus,
+      agentName: AUDITOR_CONFIG.agentName,
+      transport: isLocalHost ? 'local-bridge' : 'render-adk',
+      sessionId,
+      auditReport: parsed.auditReport,
+      critic_report: parsed.auditReport,
+      trackBCriticReport: parsed.auditReport,
+      overallVerdict: parsed.overallVerdict || undefined,
+      claims: parsed.claims,
+      references: parsed.references,
+      auditedAt: new Date().toISOString(),
+    },
+  };
+}
+
+const DRAFT_CORRECTION_VERDICT_REGEX =
+  /\b(?:inaccurate|partially\s+accurate|failed|fail|false|incorrect|refuted|contradicted)\b/i;
+
+const DRAFT_ACCURATE_VERDICT_REGEX =
+  /^(?:accurate|verified|supported|confirmed|correct|true)$/i;
+
+export interface ParsedDraftDiffResult {
+  ok: boolean;
+  criticReport: string;
+  rawCriticReport: string;
+  claims: AuditClaim[];
+  draftOverallVerdict: string;
+  agreementCount?: AuditAgreementCount;
+  hasDraftCorrections: boolean;
+}
+
+/**
+ * Parse Track C (`[DRAFT_DIFF_ONLY]`) ADK events:
+ * Reads ONLY `critic_agent` (explicitly ignores `reviser_agent`) to extract
+ * Aster's claim-by-claim verdicts, agreement count, and draft OVERALL VERDICT.
+ */
+export function parseDraftDiffCriticEvents(events: unknown): ParsedDraftDiffResult {
+  if (!Array.isArray(events)) {
+    return {
+      ok: false,
+      criticReport: '',
+      rawCriticReport: '',
+      claims: [],
+      draftOverallVerdict: '',
+      hasDraftCorrections: false,
+    };
+  }
+
+  let lastCriticText = '';
+  for (const rawEv of events) {
+    if (!rawEv || typeof rawEv !== 'object') continue;
+    const ev = rawEv as AdkEventObject;
+    const author = typeof ev.author === 'string' ? ev.author.trim() : '';
+    // Explicitly parse ONLY critic_agent; ignore reviser_agent on Track C
+    if (author !== 'critic_agent') continue;
+    const text = joinNonEmptyEventText(ev);
+    if (text) {
+      lastCriticText = text;
+    }
+  }
+
+  if (!lastCriticText) {
+    return {
+      ok: false,
+      criticReport: '',
+      rawCriticReport: '',
+      claims: [],
+      draftOverallVerdict: '',
+      hasDraftCorrections: false,
+    };
+  }
+
+  const parsed = parseCriticReport(lastCriticText);
+  const claims = parsed.claims;
+  const draftOverallVerdict = parsed.overallVerdict;
+
+  // Compute agreement count across evaluated claims (or fall back to explicit ratio in critic text)
+  let agreementCount: AuditAgreementCount | undefined;
+  if (claims.length > 0) {
+    const accurate = claims.filter(
+      (c) =>
+        Boolean(c.verdict) &&
+        !DRAFT_CORRECTION_VERDICT_REGEX.test(c.verdict || '') &&
+        DRAFT_ACCURATE_VERDICT_REGEX.test((c.verdict || '').trim())
+    ).length;
+    agreementCount = { accurate, total: claims.length };
+  } else {
+    const ratioMatch = lastCriticText.match(
+      /\b(?:agreement|matched|accurate(?:\s+claims)?)\s*[:\-–—]?\s*(\d+)\s*(?:\/|out\s+of)\s*(\d+)\b/i
+    );
+    if (ratioMatch) {
+      const accurate = Number(ratioMatch[1]);
+      const total = Number(ratioMatch[2]);
+      if (Number.isFinite(accurate) && Number.isFinite(total) && total > 0 && accurate <= total) {
+        agreementCount = { accurate, total };
+      }
+    }
+  }
+
+  // Flag draft corrections if ANY claim is Inaccurate / Partially Accurate (or draft OVERALL VERDICT is)
+  const hasFlaggedClaim = claims.some(
+    (c) => Boolean(c.verdict) && DRAFT_CORRECTION_VERDICT_REGEX.test(c.verdict || '')
+  );
+  const hasFlaggedOverall = Boolean(
+    draftOverallVerdict && DRAFT_CORRECTION_VERDICT_REGEX.test(draftOverallVerdict)
+  );
+  const hasExplicitLineFlag =
+    claims.length === 0 &&
+    /(?:verdict|assessment|status)\s*[:\-–—]\s*(?:\*{1,2})?(?:inaccurate|partially\s+accurate|failed|incorrect)/i.test(
+      lastCriticText
+    );
+
+  const hasDraftCorrections = hasFlaggedClaim || hasFlaggedOverall || hasExplicitLineFlag;
+
+  return {
+    ok: true,
+    criticReport: cleanAuditReportText(lastCriticText),
+    rawCriticReport: lastCriticText,
+    claims,
+    draftOverallVerdict,
+    agreementCount,
+    hasDraftCorrections,
+  };
+}
+
+export interface RunDraftDiffAuditInput {
+  question: string;
+  verifiedAnswer: string;
+  localDraft: string;
+  bridgeUrl?: string;
+}
+
+export interface RunDraftDiffAuditOutput extends ParsedDraftDiffResult {
+  diffSessionId: string;
+  errorReason?: string;
+}
+
+/**
+ * Track C (Background Draft Audit — Render):
+ * Fires one background POST `/run` on an isolated `diff-<uuid>` sessionId so it never
+ * pollutes main chat history, comparing Aster's completed local draft against Track B's
+ * verified ground truth and parsing ONLY `critic_agent`.
+ */
+export async function runDraftDiffAudit(
+  input: RunDraftDiffAuditInput
+): Promise<RunDraftDiffAuditOutput> {
+  const { question, verifiedAnswer, localDraft } = input;
+  const bridgeBase = normalizeBridgeUrl(input.bridgeUrl);
+  const diffSessionId = `diff-${generateRandomUuid()}`;
+
+  const diffPrompt = [
+    '[DRAFT_DIFF_ONLY]',
+    `Question: ${question.trim()}`,
+    `Verified Ground Truth: ${verifiedAnswer.trim()}`,
+    `Local Draft (Aster): ${localDraft.trim()}`,
+  ].join('\n');
+
+  const transportRes = await executeAdkRunRequest({
+    bridgeBase,
+    sessionId: diffSessionId,
+    messageText: diffPrompt,
+  });
+
+  if (!transportRes.ok || !Array.isArray(transportRes.events)) {
+    return {
+      ok: false,
+      diffSessionId,
+      criticReport: '',
+      rawCriticReport: '',
+      claims: [],
+      draftOverallVerdict: '',
+      hasDraftCorrections: false,
+      errorReason: transportRes.errorReason || 'Draft diff audit did not return ADK events.',
+    };
+  }
+
+  const parsed = parseDraftDiffCriticEvents(transportRes.events);
+  return {
+    ...parsed,
+    diffSessionId,
   };
 }
 
@@ -843,10 +1361,6 @@ export interface RunAuditorInput {
   draft: string;
   conversationId: string;
   bridgeUrl?: string;
-  gcpAccessToken?: string;
-  history?: Array<{ role: string; content: string }>;
-  systemInstruction?: string;
-  context?: string;
 }
 
 export interface RunAuditorOutput {
@@ -855,416 +1369,70 @@ export interface RunAuditorOutput {
 }
 
 /**
- * Full verification pipeline for Aster v3.0 Online Verified Mode:
- *   1. Try Auditor Bridge (default: https://llm-auditor-bridge-819900092087.us-east1.run.app/audit) if reachable.
- *   2. If unreachable and a temporary GCP OAuth Access Token is configured,
- *      call Vertex AI :query and :streamQuery?alt=sse directly from browser
- *      (falling back seamlessly to /api/vertex-audit proxy if browser CORS blocks).
- *   3. If both bridge is unreachable and no manual token is pasted,
- *      automatically call POST /api/cloud-audit (Cloud Run metadata token + Vertex AI).
- *   4. Otherwise return graceful unverified metadata preserving the local draft.
+ * Legacy / explicit-draft ADK `/run` helper (used when the user explicitly pastes a
+ * `"User Question: ... Draft LLM Answer: ..."` prompt to audit).
  */
 export async function runLlmAuditor(input: RunAuditorInput): Promise<RunAuditorOutput> {
-  const { question, draft, conversationId, gcpAccessToken, history, systemInstruction, context } = input;
+  const { question, draft, conversationId } = input;
   const { effectiveDraft, hasRealDraft } = normalizeAuditDraft(question, draft);
   const originalDraftForUi = hasRealDraft ? effectiveDraft : '';
   const bridgeBase = normalizeBridgeUrl(input.bridgeUrl);
-  const isRemoteHttpsBridge = /^https:\/\//i.test(bridgeBase);
-  const cachedSessionId = conversationSessionCache.get(conversationId);
+  const sessionId = generateSessionId(conversationId);
+  const isLocalHost = /^https?:\/\/(127\.0\.0\.1|localhost)(:|\/|$)/i.test(bridgeBase);
 
-  // 1. Probe & call Auditor Bridge (defaults to https://llm-auditor-bridge-819900092087.us-east1.run.app)
-  let bridgeErrorReason = '';
-  const bridgeHealth = await probeAuditorBridge(bridgeBase);
-  if (bridgeHealth.connected || isRemoteHttpsBridge) {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      const controller = new AbortController();
-      timer = setTimeout(() => controller.abort(), AUDITOR_TIMEOUT_MS);
-      const res = await fetch(`${bridgeBase}/audit`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: controller.signal,
-        body: JSON.stringify({
-          question,
-          draft: effectiveDraft,
-          conversation_id: conversationId,
-          session_id: cachedSessionId,
-        }),
-      });
-      const rawBody = await res.text().catch(() => '');
+  const transportRes = await executeAdkRunRequest({
+    bridgeBase,
+    sessionId,
+    messageText: `Question: ${question.trim()}\nAnswer: ${effectiveDraft}`,
+  });
 
-      if (res.ok) {
-        let parsedJson: unknown = null;
-        try {
-          parsedJson = rawBody ? JSON.parse(rawBody) : null;
-        } catch {
-          parsedJson = null;
-        }
-
-        if (parsedJson && typeof parsedJson === 'object' && !Array.isArray(parsedJson)) {
-          const data = parsedJson as Record<string, unknown>;
-          const rawVerified = extractVerifiedAnswerFromPayload(data);
-          const rawReport = pickFirstNonEmptyText(
-            data?.critic_report,
-            data?.criticReport,
-            data?.auditReport,
-            data?.audit_report,
-            data?.report
-          );
-          const rawSummary = pickFirstNonEmptyText(
-            data?.summary,
-            data?.verification_summary,
-            data?.verificationSummary
-          );
-          const parsedClaims = sanitizeClaims(data?.claims ?? data?.verified_claims);
-          const mergedReferences = sanitizeReferences([
-            ...(Array.isArray(data?.references) ? data.references : []),
-            ...(Array.isArray(data?.sources) ? data.sources : []),
-            ...(Array.isArray(data?.links) ? data.links : []),
-            ...(Array.isArray(data?.urls) ? data.urls : []),
-          ]);
-          const okFlag = data?.ok === undefined ? Boolean(rawVerified || rawReport || rawSummary) : Boolean(data.ok);
-
-          if (okFlag && (rawVerified || rawReport || rawSummary)) {
-            const sid = safeToString(data?.sessionId ?? data?.session_id).trim();
-            if (sid) {
-              conversationSessionCache.set(conversationId, sid);
-            }
-            const cleanedVerified = cleanAsterText(rawVerified || rawReport || rawSummary);
-            return {
-              verifiedAnswer: cleanedVerified || originalDraftForUi,
-              audit: {
-                status: 'verified',
-                agentName:
-                  safeToString(data?.agentName ?? data?.agent_name).trim() ||
-                  VERTEX_AUDITOR_CONFIG.agentName,
-                transport: isRemoteHttpsBridge ? 'cloud-run' : 'local-bridge',
-                sessionId: sid || undefined,
-                originalDraft: originalDraftForUi,
-                auditReport: cleanAuditReportText(rawReport),
-                critic_report: cleanAuditReportText(rawReport),
-                summary: cleanAuditReportText(rawSummary),
-                claims: parsedClaims,
-                linkChecks: sanitizeLinkChecks(data?.linkChecks ?? data?.link_checks),
-                references: mergedReferences,
-                region:
-                  safeToString(data?.region ?? data?.location).trim() ||
-                  VERTEX_AUDITOR_CONFIG.location,
-                auditedAt:
-                  safeToString(data?.auditedAt ?? data?.audited_at).trim() ||
-                  new Date().toISOString(),
-              },
-            };
-          }
-        } else if (rawBody.trim() && !rawBody.trim().startsWith('<')) {
-          // Handle plain-text or SSE bridge responses cleanly
-          const sseParsed = parseAdkSseStream(rawBody);
-          const textCandidate = cleanAsterText(
-            sseParsed.verifiedAnswer || sseParsed.auditReport || rawBody
-          );
-          if (textCandidate) {
-            return {
-              verifiedAnswer: textCandidate,
-              audit: {
-                status: 'verified',
-                agentName: VERTEX_AUDITOR_CONFIG.agentName,
-                transport: 'local-bridge',
-                originalDraft: originalDraftForUi,
-                auditReport: sseParsed.auditReport,
-                linkChecks: [],
-                references: sseParsed.references,
-                auditedAt: new Date().toISOString(),
-              },
-            };
-          }
-        }
-
-        const errFromObj =
-          parsedJson && typeof parsedJson === 'object' && !Array.isArray(parsedJson)
-            ? safeToString((parsedJson as Record<string, unknown>)?.error).trim()
-            : '';
-        bridgeErrorReason =
-          errFromObj ||
-          'Auditor Bridge returned an unexpected response format.';
-      } else {
-        let errMessage = '';
-        try {
-          const errParsed = rawBody ? JSON.parse(rawBody) : null;
-          if (errParsed && typeof errParsed === 'object' && !Array.isArray(errParsed)) {
-            const errObj = errParsed as Record<string, unknown>;
-            errMessage = safeToString(errObj?.error ?? errObj?.message).trim();
-          }
-        } catch {
-          // Non-JSON HTML error page (e.g., 502/504 gateway response)
-        }
-        bridgeErrorReason =
-          errMessage || `Auditor Bridge returned HTTP ${res.status}.`;
-      }
-    } catch (err) {
-      const isAbort =
-        err instanceof Error && (err.name === 'AbortError' || /abort/i.test(err.message));
-      bridgeErrorReason = isAbort
-        ? 'Auditor Bridge request timed out.'
-        : err instanceof Error
-        ? err.message
-        : 'Auditor Bridge request failed.';
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
+  if (!transportRes.ok || !Array.isArray(transportRes.events)) {
+    return {
+      verifiedAnswer: originalDraftForUi,
+      audit: {
+        status: 'unverified',
+        agentName: AUDITOR_CONFIG.agentName,
+        transport: isLocalHost ? 'local-bridge' : 'render-adk',
+        sessionId,
+        originalDraft: originalDraftForUi,
+        errorReason:
+          transportRes.errorReason ||
+          'Auditor server returned an empty or unexpected ADK event response.',
+        auditedAt: new Date().toISOString(),
+      },
+    };
   }
 
-  // 2. Cloud Preview Direct Browser Call with temporary GCP OAuth2 Access Token
-  const cleanToken = sanitizeGcpToken(gcpAccessToken || '');
-  if (cleanToken) {
-    const linkChecks = hasRealDraft ? await runLinkPreChecksViaServer(effectiveDraft) : [];
-
-    // 2a. Call Vertex AI :query and :streamQuery?alt=sse DIRECTLY from the browser
-    // (bypasses server.ts so Cloud Run never strips/overwrites the Authorization header)
-    try {
-      const directRes = await callVertexDirectlyFromBrowser({
-        question,
-        draft: effectiveDraft,
-        conversationId,
-        accessToken: cleanToken,
-        linkChecks,
-      });
-      return {
-        verifiedAnswer: cleanAsterText(directRes.verifiedAnswer),
-        audit: {
-          status: 'verified',
-          agentName: VERTEX_AUDITOR_CONFIG.agentName,
-          transport: 'direct-vertex',
-          sessionId: directRes.sessionId,
-          originalDraft: originalDraftForUi,
-          auditReport: cleanAuditReportText(directRes.auditReport),
-          linkChecks,
-          references: directRes.references,
-          auditedAt: new Date().toISOString(),
-        },
-      };
-    } catch (directErr) {
-      // If Vertex AI itself returned an HTTP error (e.g. 401 expired token, 403 IAM), report it directly
-      if (directErr instanceof VertexHttpError) {
-        return {
-          verifiedAnswer: originalDraftForUi,
-          audit: {
-            status: 'unverified',
-            agentName: VERTEX_AUDITOR_CONFIG.agentName,
-            transport: 'direct-vertex',
-            originalDraft: originalDraftForUi,
-            linkChecks,
-            errorReason: directErr.message,
-            auditedAt: new Date().toISOString(),
-          },
-        };
-      }
-
-      // 2b. Only if browser CORS/network blocked direct fetch, fall back to /api/vertex-audit
-      // passing gcpAccessToken strictly in the JSON POST body (NEVER in Authorization header to server.ts!)
-      try {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), AUDITOR_TIMEOUT_MS);
-        const proxyRes = await fetch('/api/vertex-audit', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-          },
-          signal: controller.signal,
-          body: JSON.stringify({
-            question,
-            draft: effectiveDraft,
-            conversationId,
-            sessionId: conversationSessionCache.get(conversationId),
-            linkChecks,
-            gcpAccessToken: cleanToken,
-          }),
-        });
-        clearTimeout(timer);
-
-        if (proxyRes.ok) {
-          const proxyText = await proxyRes.text().catch(() => '');
-          let proxyData: Record<string, unknown> | null = null;
-          try {
-            const parsed = proxyText ? JSON.parse(proxyText) : null;
-            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-              proxyData = parsed as Record<string, unknown>;
-            }
-          } catch {
-            proxyData = null;
-          }
-          const rawVerified = extractVerifiedAnswerFromPayload(proxyData);
-          const rawReport = pickFirstNonEmptyText(
-            proxyData?.auditReport,
-            proxyData?.audit_report,
-            proxyData?.report
-          );
-          if ((proxyData?.ok === undefined ? Boolean(rawVerified || rawReport) : Boolean(proxyData.ok)) && (rawVerified || rawReport)) {
-            const sid = safeToString(proxyData?.sessionId).trim();
-            if (sid) {
-              conversationSessionCache.set(conversationId, sid);
-            }
-            return {
-              verifiedAnswer: cleanAsterText(rawVerified || rawReport),
-              audit: {
-                status: 'verified',
-                agentName:
-                  safeToString(proxyData?.agentName).trim() || VERTEX_AUDITOR_CONFIG.agentName,
-                transport: 'preview-proxy',
-                sessionId: sid || undefined,
-                originalDraft: originalDraftForUi,
-                auditReport: cleanAuditReportText(rawReport),
-                linkChecks: Array.isArray(proxyData?.linkChecks)
-                  ? sanitizeLinkChecks(proxyData.linkChecks)
-                  : linkChecks,
-                references: sanitizeReferences(proxyData?.references),
-                auditedAt: safeToString(proxyData?.auditedAt).trim() || new Date().toISOString(),
-              },
-            };
-          }
-        } else {
-          const errJson = await proxyRes.json().catch(() => ({}));
-          return {
-            verifiedAnswer: originalDraftForUi,
-            audit: {
-              status: 'unverified',
-              agentName: VERTEX_AUDITOR_CONFIG.agentName,
-              transport: 'preview-proxy',
-              originalDraft: originalDraftForUi,
-              linkChecks,
-              errorReason:
-                safeToString(errJson?.error).trim() ||
-                (directErr instanceof Error
-                  ? directErr.message
-                  : `Vertex AI Auditor returned HTTP ${proxyRes.status}.`),
-              auditedAt: new Date().toISOString(),
-            },
-          };
-        }
-      } catch (proxyErr) {
-        return {
-          verifiedAnswer: originalDraftForUi,
-          audit: {
-            status: 'unverified',
-            agentName: VERTEX_AUDITOR_CONFIG.agentName,
-            transport: 'none',
-            originalDraft: originalDraftForUi,
-            linkChecks,
-            errorReason:
-              proxyErr instanceof Error
-                ? proxyErr.message
-                : directErr instanceof Error
-                ? directErr.message
-                : 'Unable to reach Vertex AI Auditor.',
-            auditedAt: new Date().toISOString(),
-          },
-        };
-      }
-    }
+  const parsed = parseAdkRunEvents(transportRes.events);
+  const finalVerified = parsed.verifiedAnswer || parsed.auditReport;
+  if (finalVerified) {
+    return {
+      verifiedAnswer: finalVerified,
+      audit: {
+        status: parsed.auditStatus,
+        agentName: AUDITOR_CONFIG.agentName,
+        transport: isLocalHost ? 'local-bridge' : 'render-adk',
+        sessionId,
+        originalDraft: originalDraftForUi,
+        auditReport: parsed.auditReport,
+        critic_report: parsed.auditReport,
+        overallVerdict: parsed.overallVerdict || undefined,
+        claims: parsed.claims,
+        references: parsed.references,
+        auditedAt: new Date().toISOString(),
+      },
+    };
   }
 
-  // 3. Automatic Cloud Run Server-Side Fallback (POST /api/cloud-audit):
-  // When both the bridge is unreachable and no manual token is pasted,
-  // use Cloud Run's built-in metadata server token on server.ts to generate
-  // a Vertex AI gemini-2.5-flash draft (if Ollama was unreachable) and verify via llm-auditor-30982.
-  let cloudTimer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    const controller = new AbortController();
-    cloudTimer = setTimeout(() => controller.abort(), AUDITOR_TIMEOUT_MS);
-    const cloudRes = await fetch('/api/cloud-audit', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      signal: controller.signal,
-      body: JSON.stringify({
-        question,
-        draft: originalDraftForUi,
-        conversationId,
-        sessionId: cachedSessionId,
-        history: Array.isArray(history) ? history.slice(-8) : [],
-        systemInstruction,
-        context,
-      }),
-    });
-
-    if (cloudRes.ok) {
-      const cloudText = await cloudRes.text().catch(() => '');
-      let cloudData: Record<string, unknown> | null = null;
-      try {
-        const parsed = cloudText ? JSON.parse(cloudText) : null;
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          cloudData = parsed as Record<string, unknown>;
-        }
-      } catch {
-        cloudData = null;
-      }
-      const rawVerified = extractVerifiedAnswerFromPayload(cloudData);
-      const rawReport = pickFirstNonEmptyText(
-        cloudData?.auditReport,
-        cloudData?.audit_report,
-        cloudData?.report
-      );
-      if ((cloudData?.ok === undefined ? Boolean(rawVerified || rawReport) : Boolean(cloudData.ok)) && (rawVerified || rawReport)) {
-        const sid = safeToString(cloudData?.sessionId ?? cloudData?.session_id).trim();
-        if (sid) {
-          conversationSessionCache.set(conversationId, sid);
-        }
-        const returnedDraft = cleanAsterText(
-          safeToString(cloudData?.draft ?? cloudData?.originalDraft).trim() || originalDraftForUi
-        );
-        return {
-          verifiedAnswer: cleanAsterText(rawVerified || rawReport),
-          audit: {
-            status: 'verified',
-            agentName:
-              safeToString(cloudData?.agentName ?? cloudData?.agent_name).trim() ||
-              VERTEX_AUDITOR_CONFIG.agentName,
-            transport: 'cloud-run',
-            sessionId: sid || undefined,
-            originalDraft: returnedDraft,
-            auditReport: cleanAuditReportText(rawReport),
-            linkChecks: sanitizeLinkChecks(cloudData?.linkChecks ?? cloudData?.link_checks),
-            references: sanitizeReferences(
-              cloudData?.references ?? cloudData?.sources ?? cloudData?.links
-            ),
-            auditedAt:
-              safeToString(cloudData?.auditedAt ?? cloudData?.audited_at).trim() ||
-              new Date().toISOString(),
-          },
-        };
-      }
-    } else {
-      const errJson = await cloudRes.json().catch(() => ({}));
-      return {
-        verifiedAnswer: originalDraftForUi,
-        audit: {
-          status: 'unverified',
-          agentName: VERTEX_AUDITOR_CONFIG.agentName,
-          transport: bridgeErrorReason ? 'local-bridge' : 'none',
-          originalDraft: originalDraftForUi,
-          errorReason:
-            bridgeErrorReason ||
-            safeToString(errJson?.error).trim() ||
-            `Auditor Bridge (${bridgeBase}) is unreachable and Cloud Run auto-audit is unavailable.`,
-          auditedAt: new Date().toISOString(),
-        },
-      };
-    }
-  } catch {
-    // Fall through to graceful unverified metadata
-  } finally {
-    if (cloudTimer) clearTimeout(cloudTimer);
-  }
-
-  // 4. Unreachable & no temporary GCP token configured: gracefully keep draft
   return {
     verifiedAnswer: originalDraftForUi,
     audit: {
       status: 'unverified',
-      agentName: VERTEX_AUDITOR_CONFIG.agentName,
-      transport: bridgeErrorReason ? 'local-bridge' : 'none',
+      agentName: AUDITOR_CONFIG.agentName,
+      transport: isLocalHost ? 'local-bridge' : 'render-adk',
+      sessionId,
       originalDraft: originalDraftForUi,
-      errorReason:
-        bridgeErrorReason ||
-        `Auditor Bridge (${bridgeBase}) is unreachable, Cloud Run auto-audit is unavailable, and no temporary GCP OAuth Access Token is configured in Settings.`,
+      errorReason: 'Auditor server returned an empty or unexpected ADK event response.',
       auditedAt: new Date().toISOString(),
     },
   };

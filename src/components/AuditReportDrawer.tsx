@@ -9,12 +9,18 @@ import {
   FileText,
   CheckCircle2,
   XCircle,
+  AlertTriangle,
   SearchCheck,
+  Loader2,
 } from 'lucide-react';
 import { AuditClaim, AuditMetadata, AuditReference } from '../types';
 import {
-  VERTEX_AUDITOR_CONFIG,
+  AUDITOR_CONFIG,
+  extractReferencesFromCriticReport,
+  isApologyOrFallbackText,
   isSafeHttpUrl,
+  parseCriticReport,
+  resolveDisplayAuditStatus,
   safeToString,
 } from '../services/auditorService';
 import { cleanAsterText, cleanAuditReportText } from '../services/textCleaner';
@@ -25,110 +31,99 @@ interface AuditReportDrawerProps {
   verifiedAnswer?: string;
   elapsedMs?: number;
   onOpenSettings?: () => void;
+  onRequestDraftDiff?: () => void;
 }
 
 const DEFAULT_VERIFICATION_SUMMARY =
-  'All factual claims and statements in this response were cross-examined and verified via Google Search grounding by Vertex AI ADK Reasoning Engine (llm-auditor-30982).';
+  'No detailed critic report text was returned by critic_agent for this turn.';
 
-const GENERIC_CLAIM_PATTERNS = [
-  /^all (factual )?claims( and statements)? (were |are )?verified\.?$/i,
-  /^no (factual )?errors( were)? found\.?$/i,
-  /^verified\.?$/i,
-  /^response (is )?accurate\.?$/i,
-];
-
-function isGenericClaimText(text: string): boolean {
-  const normalized = text.trim();
-  if (normalized.length < 18) return true;
-  return GENERIC_CLAIM_PATTERNS.some((rx) => rx.test(normalized));
+function getVerdictBadgeStyle(verdict: string): {
+  classes: string;
+  kind: 'positive' | 'negative' | 'neutral';
+} {
+  const lower = verdict.trim().toLowerCase();
+  if (/\b(?:inaccurate|failed|fail|false|incorrect|refuted|contradicted)\b/.test(lower)) {
+    return {
+      classes: 'bg-[#F7E2DB] border-[#E5B5A1] text-[#8E3B2B]',
+      kind: 'negative',
+    };
+  }
+  if (
+    /\b(?:not\s+applicable|n\/a|partially\s+accurate|disputed|unsupported|unverifiable|incomplete)\b/.test(
+      lower
+    )
+  ) {
+    return {
+      classes: 'bg-[#F4EAE0] border-[#DFC7B4] text-[#7A5438]',
+      kind: 'neutral',
+    };
+  }
+  if (/\b(?:accurate|verified|supported|confirmed|correct|true)\b/.test(lower)) {
+    return {
+      classes: 'bg-[#DCF0E4] border-[#B2DEC4] text-[#1E6641]',
+      kind: 'positive',
+    };
+  }
+  return {
+    classes: 'bg-[#EFE8E2] border-[#D8C9BE] text-[#5C545E]',
+    kind: 'neutral',
+  };
 }
 
-function extractClaimsFromAnswer(answerText: string): Array<{ text: string; verdict: string }> {
-  const cleaned = cleanAsterText(answerText || '')
-    .replace(/```[\s\S]*?```/g, ' ')
-    .replace(/\$\$[\s\S]*?\$\$/g, ' ')
-    .replace(/^#{1,6}\s+/gm, '')
-    .trim();
-
-  if (!cleaned) return [];
-
-  const candidates: string[] = [];
-  const lines = cleaned
-    .split(/\n+/)
-    .map((line) => line.replace(/^(\s*[-*•]|\s*\d+[.)])\s+/, '').trim())
-    .filter((line) => line.length >= 24);
-
-  for (const line of lines) {
-    // Split long paragraphs into crisp factual sentences
-    if (line.length > 180) {
-      const sentences = line
-        .split(/(?<=[.!?])\s+(?=[A-Z0-9"'(])/)
-        .map((s) => s.trim())
-        .filter((s) => s.length >= 24);
-      candidates.push(...sentences);
-    } else {
-      candidates.push(line);
-    }
-  }
-
-  const unique: Array<{ text: string; verdict: string }> = [];
-  const seen = new Set<string>();
-  for (const raw of candidates) {
-    const item = raw.replace(/\s+/g, ' ').trim();
-    const key = item.toLowerCase().slice(0, 64);
-    if (!item || seen.has(key) || isGenericClaimText(item)) continue;
-    // Skip trailing rhetorical questions
-    if (item.endsWith('?') && unique.length >= 2) continue;
-    seen.add(key);
-    unique.push({
-      text: item.length > 220 ? `${item.slice(0, 217).trim()}...` : item,
-      verdict: 'VERIFIED',
-    });
-    if (unique.length >= 4) break;
-  }
-
-  return unique;
-}
-
-function normalizeClaimItems(
+function normalizeCriticClaims(
   rawClaims: AuditMetadata['claims'],
-  verifiedAnswer?: string
+  parsedFallbackClaims: AuditClaim[]
 ): Array<{ text: string; verdict: string; justification?: string }> {
-  const structured: Array<{ text: string; verdict: string; justification?: string }> = [];
+  const sourceList: Array<string | AuditClaim> =
+    Array.isArray(rawClaims) && rawClaims.length > 0 ? rawClaims : parsedFallbackClaims;
 
-  if (Array.isArray(rawClaims)) {
-    for (const item of rawClaims) {
-      if (!item) continue;
-      if (typeof item === 'string') {
-        const txt = cleanAsterText(item).trim();
-        if (txt && !isGenericClaimText(txt)) {
-          structured.push({ text: txt, verdict: 'VERIFIED' });
-        }
-      } else if (typeof item === 'object') {
-        const claimObj = item as AuditClaim;
-        const txt = cleanAsterText(safeToString(claimObj?.claim)).trim();
-        if (txt && !isGenericClaimText(txt)) {
-          const rawVerdict = safeToString(claimObj?.verdict).trim().toUpperCase();
-          structured.push({
-            text: txt,
-            verdict: rawVerdict || 'VERIFIED',
-            justification: cleanAsterText(safeToString(claimObj?.justification)).trim() || undefined,
-          });
-        }
-      }
+  const out: Array<{ text: string; verdict: string; justification?: string }> = [];
+  const seen = new Set<string>();
+
+  for (const item of sourceList) {
+    if (!item) continue;
+    let text = '';
+    let verdict = '';
+    let justification: string | undefined;
+
+    if (typeof item === 'string') {
+      text = cleanAsterText(item).trim();
+    } else if (typeof item === 'object') {
+      const claimObj = item as AuditClaim;
+      text = cleanAsterText(safeToString(claimObj?.claim)).trim();
+      verdict = cleanAsterText(safeToString(claimObj?.verdict)).trim();
+      justification = cleanAsterText(safeToString(claimObj?.justification)).trim() || undefined;
     }
+
+    if (!text || text.length < 8 || isApologyOrFallbackText(text)) continue;
+    const key = text.toLowerCase().slice(0, 80);
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    out.push({
+      text,
+      verdict: verdict || 'Extracted',
+      justification,
+    });
   }
 
-  if (structured.length > 0) {
-    return structured.slice(0, 6);
-  }
-
-  return extractClaimsFromAnswer(verifiedAnswer || '');
+  return out.slice(0, 12);
 }
 
 function collectGroundingSources(audit: AuditMetadata): AuditReference[] {
+  const trackBReportText = safeToString(audit?.trackBCriticReport);
+  const reportTextForLinks = safeToString(audit?.critic_report || audit?.auditReport);
+  const extractedTrackBRefs = trackBReportText
+    ? extractReferencesFromCriticReport(trackBReportText)
+    : [];
+  const extractedReportRefs = reportTextForLinks
+    ? extractReferencesFromCriticReport(reportTextForLinks)
+    : [];
+
   const rawList: Array<unknown> = [
     ...(Array.isArray(audit?.references) ? audit.references : []),
+    ...extractedTrackBRefs,
+    ...extractedReportRefs,
     ...(Array.isArray(audit?.sources) ? audit.sources : []),
     ...(Array.isArray(audit?.links) ? audit.links : []),
     ...(Array.isArray(audit?.urls) ? audit.urls : []),
@@ -168,21 +163,31 @@ function collectGroundingSources(audit: AuditMetadata): AuditReference[] {
     }
     out.push({ title: displayTitle, url });
   }
-  return out.slice(0, 12);
+  return out.slice(0, 16);
 }
 
 export const AuditReportDrawer: React.FC<AuditReportDrawerProps> = ({
   audit,
-  verifiedAnswer,
   elapsedMs,
   onOpenSettings,
+  onRequestDraftDiff,
 }) => {
   const [expanded, setExpanded] = useState(false);
 
+  const rawCriticText = safeToString(audit?.critic_report || audit?.auditReport);
+
+  const parsedFromReport = useMemo(() => parseCriticReport(rawCriticText), [rawCriticText]);
+
   const claimItems = useMemo(
-    () => normalizeClaimItems(audit?.claims, verifiedAnswer),
-    [audit?.claims, verifiedAnswer]
+    () => normalizeCriticClaims(audit?.claims, parsedFromReport.claims),
+    [audit?.claims, parsedFromReport.claims]
   );
+
+  const overallVerdict = useMemo(() => {
+    const draftExplicit = cleanAsterText(safeToString(audit?.draftOverallVerdict)).trim();
+    const explicit = cleanAsterText(safeToString(audit?.overallVerdict)).trim();
+    return draftExplicit || explicit || parsedFromReport.overallVerdict || '';
+  }, [audit?.draftOverallVerdict, audit?.overallVerdict, parsedFromReport.overallVerdict]);
 
   const groundingSources = useMemo(() => collectGroundingSources(audit), [audit]);
 
@@ -206,7 +211,7 @@ export const AuditReportDrawer: React.FC<AuditReportDrawerProps> = ({
               onClick={onOpenSettings}
               className="text-[11px] font-semibold text-[#4D769C] hover:text-[#2E2930] hover:underline"
             >
-              Configure Bridge / GCP Token
+              Configure Auditor Server
             </button>
           )}
         </div>
@@ -219,14 +224,26 @@ export const AuditReportDrawer: React.FC<AuditReportDrawerProps> = ({
     );
   }
 
+  const effectiveStatus = resolveDisplayAuditStatus(audit);
+  const isIncomplete = effectiveStatus === 'incomplete';
+  const isUnverifiedNoSources = effectiveStatus === 'unverified-no-sources';
+  const isUnverifiedCheckReport = effectiveStatus === 'unverified-check-report';
+  const isGroundedVerdictMissing = effectiveStatus === 'grounded-verdict-missing';
+  const isVerifiedCorrected = effectiveStatus === 'verified-corrected';
+  const isDiffPerformed = Boolean(audit?.diffPerformed);
+  const isDiffPending = Boolean(audit?.diffPending);
+  const agreementCount =
+    audit?.agreementCount &&
+    typeof audit.agreementCount.total === 'number' &&
+    audit.agreementCount.total > 0
+      ? audit.agreementCount
+      : null;
+
   const linkChecks = Array.isArray(audit?.linkChecks)
     ? audit.linkChecks.filter((l) => Boolean(l && typeof l === 'object'))
     : [];
   const brokenCount = linkChecks.filter((l) => !l?.ok).length;
-  const agentNameText =
-    safeToString(audit?.agentName).trim() || VERTEX_AUDITOR_CONFIG.agentName;
-  const regionText =
-    safeToString(audit?.region).trim() || VERTEX_AUDITOR_CONFIG.location;
+  const agentNameText = safeToString(audit?.agentName).trim() || AUDITOR_CONFIG.agentName;
   const sessionIdText = safeToString(audit?.sessionId).trim();
 
   const summaryText =
@@ -235,32 +252,100 @@ export const AuditReportDrawer: React.FC<AuditReportDrawerProps> = ({
     ).trim() || DEFAULT_VERIFICATION_SUMMARY;
 
   const originalDraftText = cleanAsterText(safeToString(audit?.originalDraft));
+  const diffErrorText = safeToString(audit?.diffError).trim();
   const transportLabel =
-    audit?.transport === 'cloud-run'
-      ? 'Cloud Run Auto-Auditor'
-      : audit?.transport === 'direct-vertex'
-      ? 'Direct Vertex AI ADK'
-      : audit?.transport === 'preview-proxy'
-      ? 'Vertex AI ADK (Preview Proxy)'
-      : 'Cloud Run Auto-Auditor';
+    audit?.transport === 'local-bridge' ? 'Local ADK Server' : 'Render ADK Server';
+  const overallStyle = overallVerdict ? getVerdictBadgeStyle(overallVerdict) : null;
+
+  const handleToggleDrawer = () => {
+    const willExpand = !expanded;
+    setExpanded(willExpand);
+    if (
+      willExpand &&
+      onRequestDraftDiff &&
+      Boolean(originalDraftText) &&
+      effectiveStatus === 'verified' &&
+      !isDiffPerformed &&
+      !isDiffPending &&
+      !diffErrorText
+    ) {
+      onRequestDraftDiff();
+    }
+  };
 
   return (
     <div className="ml-8 mt-3 rounded-[22px] clay-panel overflow-hidden">
       <button
         type="button"
-        onClick={() => setExpanded((prev) => !prev)}
+        onClick={handleToggleDrawer}
         className="w-full flex items-center justify-between gap-3 px-4 py-3 text-left hover:opacity-90 transition-[transform,opacity] duration-150 ease-out"
       >
         <div className="flex flex-wrap items-center gap-2 text-xs">
-          <span className="w-6 h-6 rounded-full clay-pill-sky grid place-items-center shrink-0">
-            <ShieldCheck className="w-3.5 h-3.5 text-[#284763]" />
-          </span>
+          {isIncomplete ? (
+            <span className="w-6 h-6 rounded-full bg-[#FAF0E8] border border-[#E5B5A1] grid place-items-center shrink-0">
+              <ShieldAlert className="w-3.5 h-3.5 text-[#A45C46]" />
+            </span>
+          ) : isUnverifiedNoSources || isUnverifiedCheckReport ? (
+            <span className="w-6 h-6 rounded-full bg-[#FBF0DA] border border-[#E2C285] grid place-items-center shrink-0">
+              <AlertTriangle className="w-3.5 h-3.5 text-[#B47A24]" />
+            </span>
+          ) : isGroundedVerdictMissing ? (
+            <span className="w-6 h-6 rounded-full bg-[#EFE8E2] border border-[#D8C9BE] grid place-items-center shrink-0">
+              <Link2 className="w-3.5 h-3.5 text-[#5A7A99]" />
+            </span>
+          ) : isVerifiedCorrected ? (
+            <span className="w-6 h-6 rounded-full bg-[#D8F0EA] border border-[#9AD5C7] grid place-items-center shrink-0">
+              <ShieldCheck className="w-3.5 h-3.5 text-[#175B4E]" />
+            </span>
+          ) : (
+            <span className="w-6 h-6 rounded-full bg-[#DCF0E4] border border-[#B2DEC4] grid place-items-center shrink-0">
+              <ShieldCheck className="w-3.5 h-3.5 text-[#1E6641]" />
+            </span>
+          )}
           <span className="font-semibold text-[#2E2930]">
             View Claim &amp; Link Audit Report
           </span>
+          {isUnverifiedNoSources && (
+            <span className="font-mono text-[10px] px-2 py-0.5 rounded-full border font-semibold bg-[#FBF0DA] border-[#E2C285] text-[#7A531D]">
+              Unverified · No Web Sources
+            </span>
+          )}
+          {isUnverifiedCheckReport && (
+            <span className="font-mono text-[10px] px-2 py-0.5 rounded-full border font-semibold bg-[#FBF0DA] border-[#E2C285] text-[#7A531D]">
+              Unverified · Check Report
+            </span>
+          )}
+          {isGroundedVerdictMissing && (
+            <span className="font-mono text-[10px] px-2 py-0.5 rounded-full border font-semibold bg-[#EFE8E2] border-[#D8C9BE] text-[#5C545E]">
+              Grounded · Verdict Missing
+            </span>
+          )}
+          {overallVerdict && overallStyle && (
+            <span
+              className={`font-mono text-[10px] px-2 py-0.5 rounded-full border font-semibold ${overallStyle.classes}`}
+            >
+              {isDiffPerformed ? `Draft: ${overallVerdict}` : `Overall: ${overallVerdict}`}
+            </span>
+          )}
+          {agreementCount && (
+            <span className="font-mono text-[10px] px-2 py-0.5 rounded-full font-semibold bg-[#E4ECEF] border border-[#C6D6DD] text-[#2F4E5E] tabular-nums">
+              {agreementCount.accurate}/{agreementCount.total} draft claims matched
+            </span>
+          )}
+          {isDiffPending && (
+            <span className="inline-flex items-center gap-1 font-mono text-[10px] px-2 py-0.5 rounded-full font-medium bg-[#EFE8E2] text-[#6B6370]">
+              <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+              <span>Grading Aster&apos;s local draft...</span>
+            </span>
+          )}
           <span className="font-mono text-[10px] text-[#7E7682]">
             {agentNameText} · {transportLabel}
           </span>
+          {groundingSources.length > 0 && (
+            <span className="font-mono text-[10px] px-2 py-0.5 rounded-full font-medium bg-[#DCE8F2] text-[#2B5274]">
+              {groundingSources.length} reference{groundingSources.length === 1 ? '' : 's'}
+            </span>
+          )}
           {linkChecks.length > 0 && (
             <span
               className={`font-mono text-[10px] px-2 py-0.5 rounded-full font-medium ${
@@ -283,11 +368,39 @@ export const AuditReportDrawer: React.FC<AuditReportDrawerProps> = ({
 
       {expanded && (
         <div className="border-t border-[#E6DAD3] p-4 space-y-4 text-xs bg-[#F7F0EA]">
-          {/* 1. Critic / Verification Summary (never blank) */}
+          {/* 1. Overall Verdict Banner (when parsed from critic_agent) */}
+          {(overallVerdict && overallStyle) || agreementCount ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-[#FFFDFB] border border-[#E6DAD3] px-3.5 py-2.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-[11px] font-semibold uppercase tracking-wider text-[#5A7A99]">
+                  {isDiffPerformed ? "Aster Local Draft Verdict" : 'Overall Verdict'}
+                </span>
+                {agreementCount && (
+                  <span className="font-mono text-[10px] px-2 py-0.5 rounded-full bg-[#E4ECEF] border border-[#C6D6DD] text-[#2F4E5E] font-semibold tabular-nums">
+                    Agreement: {agreementCount.accurate} / {agreementCount.total} claims accurate
+                  </span>
+                )}
+              </div>
+              {overallVerdict && overallStyle && (
+                <span
+                  className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 font-mono text-[11px] font-semibold ${overallStyle.classes}`}
+                >
+                  {overallStyle.kind === 'positive' && <CheckCircle2 className="w-3 h-3 shrink-0" />}
+                  {overallStyle.kind === 'negative' && <XCircle className="w-3 h-3 shrink-0" />}
+                  {overallStyle.kind === 'neutral' && <AlertTriangle className="w-3 h-3 shrink-0" />}
+                  <span>{overallVerdict}</span>
+                </span>
+              )}
+            </div>
+          ) : null}
+
+          {/* 2. Critic Agent Verification Report (clickable Markdown links) */}
           <div className="space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-[11px] font-semibold uppercase tracking-wider text-[#5A7A99]">
-                Critic &amp; Verification Summary
+                {isDiffPerformed
+                  ? 'Local Draft Audit Report (critic_agent)'
+                  : 'Critic Agent Report (critic_agent)'}
               </span>
               {sessionIdText && (
                 <span className="font-mono text-[10px] text-[#7E7682]">
@@ -295,46 +408,81 @@ export const AuditReportDrawer: React.FC<AuditReportDrawerProps> = ({
                 </span>
               )}
             </div>
-            <div className="rounded-2xl clay-inset p-3.5 text-xs text-[#2E2930] leading-relaxed whitespace-pre-wrap max-h-[260px] overflow-y-auto clay-chat-scroll">
+            <div className="rounded-2xl clay-inset p-3.5 text-xs text-[#2E2930] leading-relaxed whitespace-pre-wrap max-h-[300px] overflow-y-auto clay-chat-scroll">
               <MathMessageRenderer content={summaryText} />
             </div>
           </div>
 
-          {/* 2. Verified Claims List */}
-          {claimItems.length > 0 && (
+          {/* 3. Extracted Claims & Individual Verdicts (shows loading state while on-demand Track C runs) */}
+          {isDiffPending ? (
             <div className="space-y-2">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[11px] font-semibold uppercase tracking-wider text-[#5A7A99]">
-                  Verified Factual Claims ({claimItems.length})
+                  Local Draft Claims &amp; Verdicts
+                </span>
+              </div>
+              <div className="flex items-center gap-2.5 rounded-2xl bg-[#FFFDFB] border border-[#E6DAD3] px-3.5 py-3 text-xs text-[#5C545E] shadow-[4px_6px_14px_rgba(167,144,145,0.14)]">
+                <Loader2 className="w-4 h-4 animate-spin text-[#5D89B3] shrink-0" />
+                <span className="font-medium">
+                  Grading Aster&apos;s local draft against verified ground truth...
+                </span>
+              </div>
+            </div>
+          ) : claimItems.length > 0 ? (
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-semibold uppercase tracking-wider text-[#5A7A99]">
+                  {isDiffPerformed
+                    ? `Local Draft Claims & Verdicts (${claimItems.length})`
+                    : `Extracted Claims & Verdicts (${claimItems.length})`}
                 </span>
               </div>
               <div className="space-y-2">
-                {claimItems.map((item, idx) => (
-                  <div
-                    key={idx}
-                    className="flex items-start justify-between gap-3 rounded-2xl bg-[#FFFDFB] border border-[#E6DAD3] px-3.5 py-2.5 shadow-[4px_6px_14px_rgba(167,144,145,0.14)]"
-                  >
-                    <div className="min-w-0 flex-1 space-y-1">
-                      <p className="text-xs text-[#2E2930] leading-relaxed">
-                        {item.text}
-                      </p>
-                      {item.justification && (
-                        <p className="text-[11px] text-[#7E7682] leading-relaxed">
-                          {item.justification}
+                {claimItems.map((item, idx) => {
+                  const badgeStyle = getVerdictBadgeStyle(item.verdict);
+                  return (
+                    <div
+                      key={idx}
+                      className="flex items-start justify-between gap-3 rounded-2xl bg-[#FFFDFB] border border-[#E6DAD3] px-3.5 py-2.5 shadow-[4px_6px_14px_rgba(167,144,145,0.14)]"
+                    >
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <p className="text-xs text-[#2E2930] leading-relaxed">
+                          {item.text}
                         </p>
-                      )}
+                        {item.justification && (
+                          <p className="text-[11px] text-[#7E7682] leading-relaxed">
+                            {item.justification}
+                          </p>
+                        )}
+                      </div>
+                      <span
+                        className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-semibold shrink-0 ${badgeStyle.classes}`}
+                      >
+                        {badgeStyle.kind === 'positive' && (
+                          <CheckCircle2 className="w-3 h-3 shrink-0" />
+                        )}
+                        {badgeStyle.kind === 'negative' && (
+                          <XCircle className="w-3 h-3 shrink-0" />
+                        )}
+                        {badgeStyle.kind === 'neutral' && (
+                          <AlertTriangle className="w-3 h-3 shrink-0" />
+                        )}
+                        <span>{item.verdict}</span>
+                      </span>
                     </div>
-                    <span className="inline-flex items-center gap-1 rounded-full bg-[#DCF0E4] border border-[#B2DEC4] px-2.5 py-0.5 font-mono text-[10px] font-semibold text-[#1E6641] shrink-0">
-                      <CheckCircle2 className="w-3 h-3 shrink-0" />
-                      <span>{item.verdict}</span>
-                    </span>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
+            </div>
+          ) : null}
+
+          {diffErrorText && !isDiffPending && !isDiffPerformed && (
+            <div className="rounded-2xl border border-[#E5B5A1]/70 bg-[#FAF0E8] px-3.5 py-2.5 text-[11px] text-[#7A4B3C]">
+              Could not complete local draft grading: {diffErrorText}
             </div>
           )}
 
-          {/* 3. Automated Draft URL Pre-Check Results (when draft contained URLs) */}
+          {/* 4. Automated Draft URL Pre-Check Results (when present) */}
           {linkChecks.length > 0 && (
             <div className="space-y-2">
               <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-[#5A7A99]">
@@ -395,12 +543,11 @@ export const AuditReportDrawer: React.FC<AuditReportDrawerProps> = ({
             </div>
           )}
 
-          {/* 4. Grounding Sources & Cited URLs (with Google Search grounding badge fallback) */}
+          {/* 5. Grounding Verification — clickable Markdown links from ### Reference / ### References */}
           <div className="space-y-2">
             <div className="text-[11px] font-semibold uppercase tracking-wider text-[#5A7A99]">
-              {groundingSources.length > 0
-                ? `Cited Sources & Grounding Links (${groundingSources.length})`
-                : 'Grounding Verification'}
+              Grounding Verification
+              {groundingSources.length > 0 ? ` (${groundingSources.length} references)` : ''}
             </div>
             {groundingSources.length > 0 ? (
               <div className="flex flex-wrap gap-2">
@@ -412,17 +559,16 @@ export const AuditReportDrawer: React.FC<AuditReportDrawerProps> = ({
                     rel="noopener noreferrer"
                     className="inline-flex items-center gap-1.5 rounded-full clay-btn px-3 py-1.5 text-[11px] font-medium text-[#2E4E6E]"
                   >
-                    <span className="max-w-[240px] truncate">{ref.title}</span>
+                    <span className="max-w-[260px] truncate">{ref.title}</span>
                     <ExternalLink className="w-3 h-3 shrink-0 text-[#5D89B3]" />
                   </a>
                 ))}
               </div>
             ) : (
-              <div className="inline-flex flex-wrap items-center gap-2 rounded-full bg-[#E4EFF8] border border-[#C6DAEC] px-3.5 py-1.5 text-[11px] font-medium text-[#244766]">
-                <SearchCheck className="w-3.5 h-3.5 shrink-0 text-[#4D769C]" />
+              <div className="inline-flex flex-wrap items-center gap-2 rounded-full bg-[#F4EAE0] border border-[#DFC7B4] px-3.5 py-1.5 text-[11px] font-medium text-[#7A5438]">
+                <SearchCheck className="w-3.5 h-3.5 shrink-0 text-[#A45C46]" />
                 <span>
-                  Grounded via Google Search · Vertex AI Agent Engine (
-                  {VERTEX_AUDITOR_CONFIG.reasoningEngineId} · {regionText})
+                  No external reference URLs were cited under ### References in this critic report.
                 </span>
               </div>
             )}
@@ -433,7 +579,7 @@ export const AuditReportDrawer: React.FC<AuditReportDrawerProps> = ({
             <div className="space-y-2 pt-2 border-t border-[#E6DAD3]">
               <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-[#7E7682]">
                 <FileText className="w-3.5 h-3.5" />
-                <span>Original Draft (Before Audit)</span>
+                <span>Original Local Draft (Before Audit)</span>
               </div>
               <div className="rounded-2xl bg-[#FFFDFB] border border-[#E6DAD3] p-3.5 text-xs text-[#6B6370] leading-relaxed whitespace-pre-wrap">
                 <MathMessageRenderer content={originalDraftText} />
@@ -441,19 +587,19 @@ export const AuditReportDrawer: React.FC<AuditReportDrawerProps> = ({
             </div>
           )}
 
-          {/* 5. Compact Metadata Footer Row */}
+          {/* 6. Compact Metadata Footer Row */}
           <div className="pt-3 border-t border-[#E6DAD3] flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 text-[11px] font-mono text-[#7E7682] tabular-nums">
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
               <span>
-                Engine ID: <strong className="font-semibold text-[#2E2930]">{agentNameText}</strong>
+                Agent: <strong className="font-semibold text-[#2E2930]">{agentNameText}</strong>
               </span>
               <span aria-hidden="true">·</span>
               <span>
-                Region: <strong className="font-semibold text-[#2E2930]">{regionText}</strong>
+                Pipeline: <strong className="font-semibold text-[#2E2930]">critic_agent + reviser_agent</strong>
               </span>
               <span aria-hidden="true">·</span>
               <span>
-                Mode: <strong className="font-semibold text-[#2E2930]">{transportLabel}</strong>
+                Backend: <strong className="font-semibold text-[#2E2930]">{transportLabel}</strong>
               </span>
             </div>
             <span>
